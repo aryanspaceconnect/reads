@@ -1,0 +1,188 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root,
+[data-theme="night"] {
+  --bg-canvas: #121210;
+  --bg-surface: #191916;
+  --bg-elevated: #22211d;
+  --bg-active: #2a2924;
+  --border-hairline: #292823;
+  --border-strong: #3a3832;
+  --ink-primary: #c8c4ba;
+  --ink-secondary: #8e8a80;
+  --ink-muted: #7c786f;
+  --ink-inverse: #121210;
+  --accent: #b59461;
+  --accent-soft: #2a241b;
+  --danger: #b86f64;
+  color-scheme: dark;
+}
+
+[data-theme="charcoal"] {
+  --bg-canvas: #1c1c1a;
+  --bg-surface: #232320;
+  --bg-elevated: #2c2b27;
+  --bg-active: #34332e;
+  --border-hairline: #32312c;
+  --border-strong: #44423b;
+  --ink-primary: #d2cec5;
+  --ink-secondary: #9a968c;
+  --ink-muted: #848077;
+  --ink-inverse: #1c1c1a;
+  --accent: #c09e6c;
+  --accent-soft: #312a20;
+  --danger: #c47a6e;
+  color-scheme: dark;
+}
+
+[data-theme="paper"] {
+  --bg-canvas: #f3f0e9;
+  --bg-surface: #eae6dd;
+  --bg-elevated: #e1dcd2;
+  --bg-active: #d6d0c4;
+  --border-hairline: #d4cfc3;
+  --border-strong: #bbb5a8;
+  --ink-primary: #24221f;
+  --ink-secondary: #5e5a52;
+  --ink-muted: #6f6a61;
+  --ink-inverse: #f3f0e9;
+  --accent: #7c5d34;
+  --accent-soft: #e4dac9;
+  --danger: #9a453b;
+  color-scheme: light;
+}
+
+[data-theme="sepia"] {
+  --bg-canvas: #e7dec9;
+  --bg-surface: #ddd3bc;
+  --bg-elevated: #d3c8af;
+  --bg-active: #c8bc9f;
+  --border-hairline: #c7bba0;
+  --border-strong: #b0a388;
+  --ink-primary: #342e24;
+  --ink-secondary: #645b4d;
+  --ink-muted: #706758;
+  --ink-inverse: #e7dec9;
+  --accent: #7a5328;
+  --accent-soft: #d6c8ad;
+  --danger: #944136;
+  color-scheme: light;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    font-family: "Public Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  .dark body,
+  .dark #root {
+    letter-spacing: 0.008em;
+  }
+
+  ::selection {
+    background-color: var(--accent-soft);
+    color: var(--ink-primary);
+  }
+}
+
+.font-ui {
+  font-family: "Public Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.font-reading-serif {
+  font-family: "Source Serif 4", Georgia, "Times New Roman", serif;
+  font-optical-sizing: auto;
+}
+
+.font-reading-sans {
+  font-family: "Public Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+/* Custom flat hairline range input for page scrubbing */
+input[type="range"].reads-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 28px;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].reads-slider:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+input[type="range"].reads-slider::-webkit-slider-runnable-track {
+  height: 2px;
+  background: var(--border-strong);
+  border-radius: 1px;
+}
+
+input[type="range"].reads-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -5px;
+  border-radius: 9999px;
+  background: var(--ink-primary);
+  border: 2px solid var(--bg-surface);
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].reads-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.2);
+}
+
+input[type="range"].reads-slider::-moz-range-track {
+  height: 2px;
+  background: var(--border-strong);
+  border-radius: 1px;
+}
+
+input[type="range"].reads-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: var(--ink-primary);
+  border: 2px solid var(--bg-surface);
+}
+
+/* Subtle horizontal reflow snap container without scrollbars */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Safe area padding helpers */
+.pb-safe {
+  padding-bottom: max(0px, env(safe-area-inset-bottom));
+}
+
+.pt-safe {
+  padding-top: max(0px, env(safe-area-inset-top));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

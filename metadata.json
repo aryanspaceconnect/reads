@@ -1,0 +1,6 @@
+{
+  "name": "reads",
+  "description": "A quiet, distraction-free PDF and book reader with paginated horizontal reading and eye-friendly dark mode.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

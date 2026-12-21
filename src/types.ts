@@ -1,0 +1,78 @@
+export type ThemeTone = 'night' | 'charcoal' | 'paper' | 'sepia';
+
+export type ViewMode = 'page' | 'text';
+
+export type PdfInkMode = 'tone' | 'color' | 'original';
+
+export type ReadingFont = 'serif' | 'sans';
+
+export type LineSpacing = 'compact' | 'normal' | 'airy';
+
+export type MarginSize = 'narrow' | 'medium' | 'wide';
+
+export type FitMode = 'page' | 'width';
+
+export interface BookmarkEntry {
+  page: number;
+  label?: string;
+  createdAt: number;
+}
+
+export interface BookRecord {
+  id: string;
+  title: string;
+  author?: string;
+  fileName: string;
+  fileSize: number;
+  pageCount: number;
+  currentPage: number;
+  /** Progress fraction 0..1 when in reflow mode or general reading */
+  reflowOffset: number;
+  addedAt: number;
+  lastOpenedAt: number;
+  bookmarks: BookmarkEntry[];
+  isSample?: boolean;
+  sampleKey?: string;
+  /** Optional rendered cover thumbnail data URL */
+  coverDataUrl?: string;
+}
+
+export interface ReaderSettings {
+  theme: ThemeTone;
+  viewMode: ViewMode;
+  pdfInkMode: PdfInkMode;
+  fitMode: FitMode;
+  zoom: number;
+  font: ReadingFont;
+  fontSize: number;
+  lineSpacing: LineSpacing;
+  margin: MarginSize;
+}
+
+export interface OutlineItem {
+  title: string;
+  page: number;
+  level: number;
+}
+
+export interface ReflowBlock {
+  kind: 'heading' | 'paragraph';
+  text: string;
+  sourcePage: number;
+}
+
+export interface ThemeDefinition {
+  id: ThemeTone;
+  label: string;
+  isDark: boolean;
+  canvas: string;
+  surface: string;
+  ink: string;
+  secondary: string;
+  /** RGB tuples in 0..1 for exact SVG feComponentTransfer mapping */
+  tableR: string;
+  tableG: string;
+  tableB: string;
+  /** Fallback hue-preserving CSS filter for PDFs with photos/charts */
+  colorFilter: string;
+}
