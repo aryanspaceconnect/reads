@@ -1,5 +1,15 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type TouchEvent, type MouseEvent } from 'react';
-import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+  type TouchEvent,
+} from 'react';
+import { TextLayer, type PDFDocumentProxy, type RenderTask } from 'pdfjs-dist';
 import {
   ArrowLeft,
   Bookmark,
@@ -9,7 +19,15 @@ import {
   Moon,
   Sun,
 } from 'lucide-react';
-import type { BookRecord, OutlineItem, ReaderSettings, ReflowBlock } from '../types';
+import type {
+  BookRecord,
+  HighlightColor,
+  HighlightEntry,
+  LookupResult,
+  OutlineItem,
+  ReaderSettings,
+  ReflowBlock,
+} from '../types';
 import {
   clampPage,
   computeProgressPercent,
@@ -19,12 +37,15 @@ import {
   isDarkTheme,
   resolveSwipeAction,
   resolveTapZone,
+  type RectBox,
 } from '../utils/readerMath';
+import { lookupPhrase } from '../utils/apiClient';
 import { extractPageBlocksFromDoc, extractPdfOutline, openPdfDocument } from '../utils/pdfEngine';
-import { loadPdfBytes } from '../utils/storage';
+import { loadHighlights, loadPdfBytes, saveHighlights } from '../utils/storage';
 import { DisplayPanel } from './DisplayPanel';
 import { ContentsDrawer } from './ContentsDrawer';
 import { SlidingSegment } from './SlidingSegment';
+import { LookupPopover, SelectionToolbar } from './SelectionLookup';
 
 interface ReaderViewProps {
   book: BookRecord;
@@ -35,6 +56,58 @@ interface ReaderViewProps {
   onToggleBookmark: (bookId: string, page: number) => void;
   onRemoveBookmark: (bookId: string, page: number) => void;
   onBack: () => void;
+}
+
+interface ActiveSelection {
+  text: string;
+  context: string;
+  rect: RectBox;
+}
+
+function renderTextWithHighlights(text: string, highlights: HighlightEntry[]): ReactNode {
+  if (highlights.length === 0) return text;
+
+  const ranges: Array<{ start: number; end: number; color: HighlightColor }> = [];
+  for (const hl of highlights) {
+    const needle = hl.text.trim();
+    if (needle.length < 2) continue;
+    const idx = text.indexOf(needle);
+    if (idx !== -1) {
+      ranges.push({ start: idx, end: idx + needle.length, color: hl.color });
+    }
+  }
+  if (ranges.length === 0) return text;
+
+  ranges.sort((a, b) => a.start - b.start);
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  for (let i = 0; i < ranges.length; i++) {
+    const r = ranges[i];
+    if (r.start < cursor) continue;
+    if (r.start > cursor) {
+      nodes.push(text.slice(cursor, r.start));
+    }
+    const bg =
+      r.color === 'sage'
+        ? 'var(--hl-sage)'
+        : r.color === 'slate'
+          ? 'var(--hl-slate)'
+          : 'var(--hl-amber)';
+    nodes.push(
+      <mark
+        key={`${r.start}-${i}`}
+        className="rounded-[3px] px-[1px] text-inherit"
+        style={{ backgroundColor: bg }}
+      >
+        {text.slice(r.start, r.end)}
+      </mark>
+    );
+    cursor = r.end;
+  }
+  if (cursor < text.length) {
+    nodes.push(text.slice(cursor));
+  }
+  return nodes;
 }
 
 export function ReaderView({
@@ -58,6 +131,19 @@ export function ReaderView({
   const [isRenderingPage, setIsRenderingPage] = useState(false);
   const [scrubbingPage, setScrubbingPage] = useState<number | null>(null);
 
+  // Per-book highlights
+  const [highlights, setHighlights] = useState<HighlightEntry[]>(() => loadHighlights(book.id));
+
+  // Selection toolbar & non-overlapping phrase search lookup state
+  const [selection, setSelection] = useState<ActiveSelection | null>(null);
+  const [lookupState, setLookupState] = useState<{
+    query: string;
+    anchor: RectBox;
+    loading: boolean;
+    result: LookupResult | null;
+    error: string | null;
+  } | null>(null);
+
   // Reflow text mode state
   const [reflowBlocks, setReflowBlocks] = useState<ReflowBlock[] | null>(null);
   const [isExtractingText, setIsExtractingText] = useState(false);
@@ -66,15 +152,27 @@ export function ReaderView({
   const reflowViewportRef = useRef<HTMLDivElement>(null);
   const reflowColumnsRef = useRef<HTMLDivElement>(null);
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
-  const pendingReflowFractionRef = useRef<number | null>(book.reflowOffset > 0 ? book.reflowOffset : null);
+  const pendingReflowFractionRef = useRef<number | null>(
+    book.reflowOffset > 0 ? book.reflowOffset : null
+  );
 
-  // Canvas & swipe refs
+  // Double-buffered canvas & selectable textLayer refs
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const ghostCanvasRef = useRef<HTMLCanvasElement>(null);
+  const textLayerRef = useRef<HTMLDivElement>(null);
+  const activeTextLayerRef = useRef<TextLayer | null>(null);
   const renderTaskRef = useRef<RenderTask | null>(null);
+  const thumbCacheRef = useRef<Map<number, string>>(new Map());
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const [dragOffsetX, setDragOffsetX] = useState(0);
-  const [pageTurnFade, setPageTurnFade] = useState(false);
+
+  // Smooth directional slide transition state
+  const [turnSeq, setTurnSeq] = useState(0);
+  const [turnDir, setTurnDir] = useState<'none' | 'next' | 'prev'>('none');
+  const [ghostActive, setGhostActive] = useState<'none' | 'next' | 'prev'>('none');
+  const ghostTimerRef = useRef<number | null>(null);
+  const lastTurnDirRef = useRef<'none' | 'next' | 'prev'>('none');
 
   const dark = isDarkTheme(settings.theme);
   const isTextMode = settings.viewMode === 'text';
@@ -83,6 +181,79 @@ export function ReaderView({
     () => book.bookmarks.some((b) => b.page === pageNumber),
     [book.bookmarks, pageNumber]
   );
+
+  // Load highlights whenever switching books
+  useEffect(() => {
+    setHighlights(loadHighlights(book.id));
+    thumbCacheRef.current = new Map();
+    setSelection(null);
+    setLookupState(null);
+  }, [book.id]);
+
+  // Persist highlights per book
+  const addHighlight = useCallback(
+    (text: string, color: HighlightColor) => {
+      const cleaned = text.replace(/\s+/g, ' ').trim();
+      if (!cleaned) return;
+      const entry: HighlightEntry = {
+        id: `hl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        page: pageNumber,
+        text: cleaned.slice(0, 420),
+        color,
+        createdAt: Date.now(),
+      };
+      setHighlights((prev) => {
+        const next = [entry, ...prev].slice(0, 200);
+        saveHighlights(book.id, next);
+        return next;
+      });
+      setSelection(null);
+      window.getSelection()?.removeAllRanges();
+    },
+    [book.id, pageNumber]
+  );
+
+  const removeHighlight = useCallback(
+    (id: string) => {
+      setHighlights((prev) => {
+        const next = prev.filter((h) => h.id !== id);
+        saveHighlights(book.id, next);
+        return next;
+      });
+    },
+    [book.id]
+  );
+
+  // Trigger instant GPU-accelerated ghost snapshot slide transition
+  const triggerSlideTransition = useCallback((direction: 'next' | 'prev') => {
+    const src = canvasRef.current;
+    const ghost = ghostCanvasRef.current;
+    if (src && ghost && src.width > 0 && src.height > 0) {
+      ghost.width = src.width;
+      ghost.height = src.height;
+      ghost.style.width = src.style.width;
+      ghost.style.height = src.style.height;
+      const gCtx = ghost.getContext('2d');
+      if (gCtx) {
+        gCtx.clearRect(0, 0, ghost.width, ghost.height);
+        gCtx.drawImage(src, 0, 0);
+      }
+      if (ghostTimerRef.current) window.clearTimeout(ghostTimerRef.current);
+      setGhostActive(direction);
+      ghostTimerRef.current = window.setTimeout(() => {
+        setGhostActive('none');
+      }, 320);
+    }
+    lastTurnDirRef.current = direction;
+    setTurnDir(direction);
+    setTurnSeq((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (ghostTimerRef.current) window.clearTimeout(ghostTimerRef.current);
+    };
+  }, []);
 
   // Active chapter helper for 1-click Index button and scrubber preview
   const getChapterForPage = useCallback(
@@ -110,6 +281,8 @@ export function ReaderView({
     setLoadError(null);
     setReflowBlocks(null);
     setOutline([]);
+    setTurnDir('none');
+    setGhostActive('none');
     setPageNumber(clampPage(book.currentPage, book.pageCount));
     setPageCount(book.pageCount);
     pendingReflowFractionRef.current = book.reflowOffset > 0 ? book.reflowOffset : null;
@@ -146,6 +319,7 @@ export function ReaderView({
     return () => {
       active = false;
       renderTaskRef.current?.cancel();
+      activeTextLayerRef.current?.cancel();
       if (openedDoc) {
         openedDoc.loadingTask.destroy().catch(() => undefined);
       }
@@ -167,8 +341,7 @@ export function ReaderView({
     return () => ro.disconnect();
   }, []);
 
-  // Render current PDF page onto canvas (Page mode).
-  // Depends on `isLoadingDoc` so Page 1 ALWAYS paints immediately once loading completes and <canvas> mounts.
+  // Render current PDF page + selectable transparent TextLayer onto stage
   useEffect(() => {
     if (isLoadingDoc || !pdfDoc || isTextMode || stageSize.width <= 0 || stageSize.height <= 0) return;
     const canvas = canvasRef.current;
@@ -180,6 +353,7 @@ export function ReaderView({
     (async () => {
       try {
         renderTaskRef.current?.cancel();
+        activeTextLayerRef.current?.cancel();
         const page = await pdfDoc.getPage(pageNumber);
         if (cancelled) {
           page.cleanup();
@@ -187,7 +361,6 @@ export function ReaderView({
         }
 
         const baseVp = page.getViewport({ scale: 1 });
-        // stageSize includes the top/bottom chrome padding (pt-12 + pb-12 = 96px)
         const padX = stageSize.width < 640 ? 12 : 48;
         const padY = stageSize.width < 640 ? 20 : 32;
         const availW = Math.max(120, stageSize.width - padX * 2);
@@ -203,10 +376,13 @@ export function ReaderView({
         const cssViewport = page.getViewport({ scale });
         const renderViewport = page.getViewport({ scale: scale * dpr });
 
+        const cssW = Math.floor(cssViewport.width);
+        const cssH = Math.floor(cssViewport.height);
+
         canvas.width = Math.ceil(renderViewport.width);
         canvas.height = Math.ceil(renderViewport.height);
-        canvas.style.width = `${Math.floor(cssViewport.width)}px`;
-        canvas.style.height = `${Math.floor(cssViewport.height)}px`;
+        canvas.style.width = `${cssW}px`;
+        canvas.style.height = `${cssH}px`;
 
         const ctx = canvas.getContext('2d');
         if (!ctx) {
@@ -220,8 +396,31 @@ export function ReaderView({
         const task = page.render({ canvas, canvasContext: ctx, viewport: renderViewport });
         renderTaskRef.current = task;
         await task.promise;
-        page.cleanup();
 
+        // Build selectable transparent text layer aligned over canvas for Highlight/Copy/Search
+        const tlContainer = textLayerRef.current;
+        if (!cancelled && tlContainer) {
+          tlContainer.innerHTML = '';
+          tlContainer.style.width = `${cssW}px`;
+          tlContainer.style.height = `${cssH}px`;
+          tlContainer.style.setProperty('--total-scale-factor', String(scale));
+          try {
+            const textContent = await page.getTextContent();
+            if (!cancelled) {
+              const tl = new TextLayer({
+                textContentSource: textContent,
+                container: tlContainer,
+                viewport: cssViewport,
+              });
+              activeTextLayerRef.current = tl;
+              await tl.render();
+            }
+          } catch {
+            // Non-fatal for scanned/image-only PDFs
+          }
+        }
+
+        page.cleanup();
         if (!cancelled) {
           setIsRenderingPage(false);
         }
@@ -238,8 +437,75 @@ export function ReaderView({
     return () => {
       cancelled = true;
       renderTaskRef.current?.cancel();
+      activeTextLayerRef.current?.cancel();
     };
   }, [isLoadingDoc, pdfDoc, isTextMode, pageNumber, settings.fitMode, settings.zoom, stageSize.width, stageSize.height]);
+
+  // Listen for intentional text selection to show the floating Highlight/Search/Copy bar
+  useEffect(() => {
+    let debounceTimer: number | null = null;
+    const onSelectionChange = () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        if (panel !== 'none' || lookupState !== null) return;
+        const sel = window.getSelection();
+        const text = sel?.toString().replace(/\s+/g, ' ').trim() ?? '';
+        if (!sel || sel.rangeCount === 0 || text.length < 2) {
+          setSelection(null);
+          return;
+        }
+        const range = sel.getRangeAt(0);
+        const stage = stageRef.current;
+        if (!stage || !stage.contains(range.commonAncestorContainer)) {
+          setSelection(null);
+          return;
+        }
+        const rect = range.getBoundingClientRect();
+        if (rect.width <= 0 && rect.height <= 0) {
+          setSelection(null);
+          return;
+        }
+        const nodeText = range.commonAncestorContainer.textContent ?? '';
+        setSelection({
+          text: text.slice(0, 260),
+          context: nodeText.replace(/\s+/g, ' ').trim().slice(0, 280),
+          rect: {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+          },
+        });
+      }, 120);
+    };
+
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      document.removeEventListener('selectionchange', onSelectionChange);
+    };
+  }, [panel, lookupState]);
+
+  const handleSearchSelection = useCallback(async () => {
+    if (!selection) return;
+    const query = selection.text.slice(0, 180);
+    const context = selection.context;
+    const anchor = selection.rect;
+    setSelection(null);
+    setLookupState({ query, anchor, loading: true, result: null, error: null });
+    try {
+      const result = await lookupPhrase(query, context);
+      setLookupState({ query, anchor, loading: false, result, error: null });
+    } catch (err) {
+      setLookupState({
+        query,
+        anchor,
+        loading: false,
+        result: null,
+        error: err instanceof Error ? err.message : 'Lookup failed.',
+      });
+    }
+  }, [selection]);
 
   // Extract book text lazily when entering Reflow Text mode
   useEffect(() => {
@@ -294,7 +560,10 @@ export function ReaderView({
       setReflowTotalPages(count);
 
       if (pendingReflowFractionRef.current !== null) {
-        const target = Math.min(count - 1, Math.max(0, Math.round(pendingReflowFractionRef.current * (count - 1))));
+        const target = Math.min(
+          count - 1,
+          Math.max(0, Math.round(pendingReflowFractionRef.current * (count - 1)))
+        );
         setReflowPageIdx(target);
         pendingReflowFractionRef.current = null;
       } else {
@@ -330,12 +599,13 @@ export function ReaderView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [book.id, pageNumber, progressFraction, isLoadingDoc]);
 
-  const pulseTurn = useCallback(() => {
-    setPageTurnFade(true);
-    window.setTimeout(() => setPageTurnFade(false), 110);
+  const clearSelectionOverlays = useCallback(() => {
+    setSelection(null);
+    setLookupState(null);
   }, []);
 
   const goNext = useCallback(() => {
+    clearSelectionOverlays();
     if (isTextMode) {
       setReflowPageIdx((prev) => {
         if (prev >= reflowTotalPages - 1) return prev;
@@ -350,13 +620,14 @@ export function ReaderView({
     } else {
       setPageNumber((prev) => {
         if (prev >= pageCount) return prev;
-        pulseTurn();
+        triggerSlideTransition('next');
         return prev + 1;
       });
     }
-  }, [isTextMode, reflowTotalPages, pageCount, pulseTurn]);
+  }, [isTextMode, reflowTotalPages, pageCount, triggerSlideTransition, clearSelectionOverlays]);
 
   const goPrev = useCallback(() => {
+    clearSelectionOverlays();
     if (isTextMode) {
       setReflowPageIdx((prev) => {
         if (prev <= 0) return prev;
@@ -371,15 +642,19 @@ export function ReaderView({
     } else {
       setPageNumber((prev) => {
         if (prev <= 1) return prev;
-        pulseTurn();
+        triggerSlideTransition('prev');
         return prev - 1;
       });
     }
-  }, [isTextMode, reflowTotalPages, pageCount, pulseTurn]);
+  }, [isTextMode, reflowTotalPages, pageCount, triggerSlideTransition, clearSelectionOverlays]);
 
   const jumpToPdfPage = useCallback(
     (target: number) => {
+      clearSelectionOverlays();
       const clamped = clampPage(target, pageCount);
+      if (clamped !== pageNumber && !isTextMode) {
+        triggerSlideTransition(clamped > pageNumber ? 'next' : 'prev');
+      }
       setPageNumber(clamped);
       if (isTextMode && reflowTotalPages > 1) {
         const idx = Math.round(((clamped - 1) / Math.max(1, pageCount - 1)) * (reflowTotalPages - 1));
@@ -387,20 +662,20 @@ export function ReaderView({
       } else {
         pendingReflowFractionRef.current = pageCount > 1 ? (clamped - 1) / (pageCount - 1) : 0;
       }
-      pulseTurn();
     },
-    [isTextMode, pageCount, reflowTotalPages, pulseTurn]
+    [isTextMode, pageCount, pageNumber, reflowTotalPages, triggerSlideTransition, clearSelectionOverlays]
   );
 
   const handleToggleViewMode = useCallback(
     (mode: 'page' | 'text') => {
       if (mode === settings.viewMode) return;
+      clearSelectionOverlays();
       if (mode === 'text') {
         pendingReflowFractionRef.current = pageCount > 1 ? (pageNumber - 1) / (pageCount - 1) : 0;
       }
       onUpdateSettings({ viewMode: mode });
     },
-    [settings.viewMode, pageCount, pageNumber, onUpdateSettings]
+    [settings.viewMode, pageCount, pageNumber, onUpdateSettings, clearSelectionOverlays]
   );
 
   // Keyboard shortcuts
@@ -410,7 +685,11 @@ export function ReaderView({
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
       if (e.key === 'Escape') {
-        if (panel !== 'none') {
+        if (lookupState) {
+          setLookupState(null);
+        } else if (selection) {
+          setSelection(null);
+        } else if (panel !== 'none') {
           setPanel('none');
         } else {
           onBack();
@@ -439,15 +718,32 @@ export function ReaderView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [panel, onBack, goNext, goPrev, onToggleTheme, onToggleBookmark, book.id, pageNumber, handleToggleViewMode, isTextMode]);
+  }, [
+    panel,
+    lookupState,
+    selection,
+    onBack,
+    goNext,
+    goPrev,
+    onToggleTheme,
+    onToggleBookmark,
+    book.id,
+    pageNumber,
+    handleToggleViewMode,
+    isTextMode,
+  ]);
 
   const handleStageClick = (e: MouseEvent<HTMLDivElement>) => {
     if (panel !== 'none') return;
-    const selection = window.getSelection();
-    if (selection && selection.toString().trim().length > 0) return;
+    if (lookupState) {
+      setLookupState(null);
+      return;
+    }
+    const sel = window.getSelection();
+    if (sel && sel.toString().trim().length > 0) return;
 
     const target = e.target as HTMLElement;
-    if (target.closest('button, input, a, aside, [role="dialog"]')) return;
+    if (target.closest('button, input, a, aside, [role="dialog"], [role="toolbar"]')) return;
 
     const rect = e.currentTarget.getBoundingClientRect();
     const zone = resolveTapZone(e.clientX, rect.left, rect.width);
@@ -469,8 +765,8 @@ export function ReaderView({
     if (!touchStartRef.current || e.touches.length !== 1) return;
     const dx = e.touches[0].clientX - touchStartRef.current.x;
     const dy = e.touches[0].clientY - touchStartRef.current.y;
-    if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 8) {
-      setDragOffsetX(Math.max(-96, Math.min(96, dx * 0.45)));
+    if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 10) {
+      setDragOffsetX(Math.max(-110, Math.min(110, dx * 0.55)));
     }
   };
 
@@ -497,14 +793,21 @@ export function ReaderView({
   const scrubChapter = useMemo(() => {
     if (scrubbingPage === null) return null;
     const mappedPdf = isTextMode
-      ? clampPage(Math.round(((scrubbingPage - 1) / Math.max(1, reflowTotalPages - 1)) * (pageCount - 1)) + 1, pageCount)
+      ? clampPage(
+          Math.round(((scrubbingPage - 1) / Math.max(1, reflowTotalPages - 1)) * (pageCount - 1)) + 1,
+          pageCount
+        )
       : scrubbingPage;
     return getChapterForPage(mappedPdf);
   }, [scrubbingPage, isTextMode, reflowTotalPages, pageCount, getChapterForPage]);
 
+  const pageInClass = turnDir === 'next' ? 'page-in-next' : turnDir === 'prev' ? 'page-in-prev' : '';
+  const ghostOutClass =
+    ghostActive === 'next' ? 'page-out-next' : ghostActive === 'prev' ? 'page-out-prev' : '';
+
   return (
     <div
-      className="morph-reader-enter fixed inset-0 flex flex-col bg-[var(--bg-canvas)] text-[var(--ink-primary)] overflow-hidden select-none transition-colors duration-200"
+      className="morph-reader-enter fixed inset-0 flex flex-col bg-[var(--bg-canvas)] text-[var(--ink-primary)] overflow-hidden transition-colors duration-200"
       data-testid="reader-root"
     >
       {/* Top quiet chrome bar */}
@@ -521,19 +824,18 @@ export function ReaderView({
               onClick={onBack}
               aria-label="Back to library"
               tabIndex={chromeVisible ? 0 : -1}
-              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] active:scale-[0.95] transition-all shrink-0 focus-visible:outline-1 focus-visible:outline-[var(--accent)]"
+              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] active:scale-[0.95] transition-all shrink-0"
             >
               <ArrowLeft className="w-[18px] h-[18px]" />
             </button>
 
-            {/* 1-click Index trigger right on the book / chapter title */}
             <button
               type="button"
               onClick={() => setPanel((p) => (p === 'contents' ? 'none' : 'contents'))}
               aria-label="Open index"
               aria-expanded={panel === 'contents'}
               tabIndex={chromeVisible ? 0 : -1}
-              className={`min-h-[36px] max-w-[260px] sm:max-w-[360px] px-2.5 flex items-center gap-1.5 rounded-xl text-left transition-all active:scale-[0.98] focus-visible:outline-1 focus-visible:outline-[var(--accent)] ${
+              className={`min-h-[36px] max-w-[260px] sm:max-w-[360px] px-2.5 flex items-center gap-1.5 rounded-xl text-left transition-all active:scale-[0.98] ${
                 panel === 'contents'
                   ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)]'
                   : 'text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)]'
@@ -551,7 +853,6 @@ export function ReaderView({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
-            {/* Morphing Page / Text switch */}
             <div className="hidden sm:block mr-1">
               <SlidingSegment<'page' | 'text'>
                 size="sm"
@@ -572,7 +873,7 @@ export function ReaderView({
               onClick={() => onToggleBookmark(book.id, pageNumber)}
               aria-label={isCurrentBookmarked ? 'Remove bookmark' : 'Bookmark page'}
               aria-pressed={isCurrentBookmarked}
-              className={`min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl active:scale-[0.94] transition-all focus-visible:outline-1 focus-visible:outline-[var(--accent)] ${
+              className={`min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl active:scale-[0.94] transition-all ${
                 isCurrentBookmarked
                   ? 'text-[var(--accent)] hover:bg-[var(--bg-elevated)]'
                   : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)]'
@@ -589,7 +890,7 @@ export function ReaderView({
               tabIndex={chromeVisible ? 0 : -1}
               onClick={onToggleTheme}
               aria-label={dark ? 'Switch to light mode' : 'Switch to dark mode'}
-              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] active:scale-[0.94] transition-all focus-visible:outline-1 focus-visible:outline-[var(--accent)]"
+              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] active:scale-[0.94] transition-all"
             >
               {dark ? <Sun className="w-[17px] h-[17px]" /> : <Moon className="w-[17px] h-[17px]" />}
             </button>
@@ -600,7 +901,7 @@ export function ReaderView({
               onClick={() => setPanel((p) => (p === 'display' ? 'none' : 'display'))}
               aria-label="Display settings"
               aria-expanded={panel === 'display'}
-              className={`min-w-[38px] min-h-[38px] px-2 flex items-center justify-center rounded-xl text-sm font-reading-serif font-medium active:scale-[0.94] transition-all focus-visible:outline-1 focus-visible:outline-[var(--accent)] ${
+              className={`min-w-[38px] min-h-[38px] px-2 flex items-center justify-center rounded-xl text-sm font-reading-serif font-medium active:scale-[0.94] transition-all ${
                 panel === 'display'
                   ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)]'
                   : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)]'
@@ -637,26 +938,49 @@ export function ReaderView({
             </button>
           </div>
         ) : !isTextMode ? (
-          /* Original PDF Page View */
+          /* Double-buffered Original PDF Page View with selectable TextLayer */
           <div
-            className="flex items-center justify-center transition-opacity duration-150"
+            className="relative flex items-center justify-center"
             style={{
-              opacity: pageTurnFade ? 0.52 : isRenderingPage ? 0.86 : 1,
-              transform: dragOffsetX ? `translateX(${dragOffsetX}px)` : undefined,
-              transitionProperty: dragOffsetX ? 'none' : 'opacity, transform',
+              transform: dragOffsetX ? `translate3d(${dragOffsetX}px, 0, 0)` : undefined,
+              transition: dragOffsetX ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
             }}
           >
+            {/* Outgoing ghost snapshot slides smoothly away */}
             <canvas
-              ref={canvasRef}
-              data-testid="pdf-page-canvas"
-              className="block max-w-none"
+              ref={ghostCanvasRef}
+              aria-hidden="true"
+              className={`pointer-events-none absolute top-0 left-0 max-w-none ${
+                ghostActive !== 'none' ? ghostOutClass : 'opacity-0'
+              }`}
               style={{
                 filter: getPdfCanvasFilter(settings.theme, settings.pdfInkMode),
+                willChange: 'transform, opacity',
               }}
             />
+
+            {/* Active page canvas + aligned transparent selectable TextLayer */}
+            <div
+              key={turnSeq}
+              className={`relative ${pageInClass}`}
+              style={{
+                opacity: isRenderingPage && ghostActive === 'none' ? 0.92 : 1,
+                willChange: 'transform, opacity',
+              }}
+            >
+              <canvas
+                ref={canvasRef}
+                data-testid="pdf-page-canvas"
+                className="block max-w-none"
+                style={{
+                  filter: getPdfCanvasFilter(settings.theme, settings.pdfInkMode),
+                }}
+              />
+              <div ref={textLayerRef} className="reads-text-layer" />
+            </div>
           </div>
         ) : (
-          /* Reflowed Horizontal Multi-Column Book View */
+          /* Reflowed Horizontal Multi-Column Book View with highlights & smooth spring slide */
           <div className="w-full h-full flex items-center justify-center overflow-hidden">
             {isExtractingText ? (
               <p className="text-sm text-[var(--ink-secondary)]">Preparing text…</p>
@@ -695,10 +1019,10 @@ export function ReaderView({
                     columnFill: 'auto',
                     fontSize: `${settings.fontSize}px`,
                     lineHeight: getLineHeightValue(settings.lineSpacing),
-                    transform: `translateX(${-reflowPageIdx * stride + dragOffsetX}px)`,
+                    transform: `translate3d(${-reflowPageIdx * stride + dragOffsetX}px, 0, 0)`,
                     transition: dragOffsetX
                       ? 'none'
-                      : 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1)',
+                      : 'transform 340ms cubic-bezier(0.22, 1, 0.36, 1)',
                     willChange: 'transform',
                     color: 'var(--ink-primary)',
                   }}
@@ -715,7 +1039,7 @@ export function ReaderView({
                           marginBottom: '0.6em',
                         }}
                       >
-                        {block.text}
+                        {renderTextWithHighlights(block.text, highlights)}
                       </h2>
                     ) : (
                       <p
@@ -725,7 +1049,7 @@ export function ReaderView({
                           textWrap: 'pretty',
                         }}
                       >
-                        {block.text}
+                        {renderTextWithHighlights(block.text, highlights)}
                       </p>
                     )
                   )}
@@ -744,7 +1068,7 @@ export function ReaderView({
             goPrev();
           }}
           disabled={!canPrev}
-          className="hidden md:flex fixed left-3 top-1/2 -translate-y-1/2 w-10 h-16 items-center justify-center rounded-2xl text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-surface)]/80 disabled:opacity-0 opacity-0 hover:opacity-100 focus-visible:opacity-100 transition-opacity focus-visible:outline-1 focus-visible:outline-[var(--accent)]"
+          className="hidden md:flex fixed left-3 top-1/2 -translate-y-1/2 w-10 h-16 items-center justify-center rounded-2xl text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-surface)]/80 disabled:opacity-0 opacity-0 hover:opacity-100 focus-visible:opacity-100 transition-opacity"
         >
           <ChevronLeft className="w-5 h-5" />
         </button>
@@ -756,7 +1080,7 @@ export function ReaderView({
             goNext();
           }}
           disabled={!canNext}
-          className="hidden md:flex fixed right-3 top-1/2 -translate-y-1/2 w-10 h-16 items-center justify-center rounded-2xl text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-surface)]/80 disabled:opacity-0 opacity-0 hover:opacity-100 focus-visible:opacity-100 transition-opacity focus-visible:outline-1 focus-visible:outline-[var(--accent)]"
+          className="hidden md:flex fixed right-3 top-1/2 -translate-y-1/2 w-10 h-16 items-center justify-center rounded-2xl text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-surface)]/80 disabled:opacity-0 opacity-0 hover:opacity-100 focus-visible:opacity-100 transition-opacity"
         >
           <ChevronRight className="w-5 h-5" />
         </button>
@@ -781,7 +1105,7 @@ export function ReaderView({
             onClick={goPrev}
             disabled={!canPrev}
             aria-label="Previous page"
-            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] disabled:opacity-30 active:scale-[0.94] transition-all shrink-0 focus-visible:outline-1 focus-visible:outline-[var(--accent)]"
+            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] disabled:opacity-30 active:scale-[0.94] transition-all shrink-0"
           >
             <ChevronLeft className="w-4 h-4" />
           </button>
@@ -819,8 +1143,8 @@ export function ReaderView({
             type="button"
             tabIndex={chromeVisible ? 0 : -1}
             onClick={() => setPanel((p) => (p === 'contents' ? 'none' : 'contents'))}
-            aria-label="Jump to page or chapter"
-            className="text-xs tabular-nums text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] px-2 py-1.5 rounded-lg whitespace-nowrap shrink-0 transition-colors focus-visible:outline-1 focus-visible:outline-[var(--accent)]"
+            aria-label="Open index"
+            className="text-xs tabular-nums text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] px-2 py-1.5 rounded-lg whitespace-nowrap shrink-0 transition-colors"
             data-testid="page-indicator"
           >
             <span>
@@ -835,7 +1159,7 @@ export function ReaderView({
             onClick={goNext}
             disabled={!canNext}
             aria-label="Next page"
-            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] disabled:opacity-30 active:scale-[0.94] transition-all shrink-0 focus-visible:outline-1 focus-visible:outline-[var(--accent)]"
+            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] disabled:opacity-30 active:scale-[0.94] transition-all shrink-0"
           >
             <ChevronRight className="w-4 h-4" />
           </button>
@@ -852,6 +1176,29 @@ export function ReaderView({
           style={{ width: `${progressPercent}%` }}
         />
       </div>
+
+      {/* Floating non-overlapping Selection Toolbar */}
+      {selection && !lookupState && panel === 'none' && (
+        <SelectionToolbar
+          text={selection.text}
+          anchor={selection.rect}
+          onHighlight={(color) => addHighlight(selection.text, color)}
+          onSearch={() => void handleSearchSelection()}
+          onClose={() => setSelection(null)}
+        />
+      )}
+
+      {/* Floating non-overlapping Phrase Lookup Card */}
+      {lookupState && (
+        <LookupPopover
+          query={lookupState.query}
+          anchor={lookupState.anchor}
+          isLoading={lookupState.loading}
+          result={lookupState.result}
+          error={lookupState.error}
+          onClose={() => setLookupState(null)}
+        />
+      )}
 
       {panel === 'display' && (
         <DisplayPanel
@@ -872,12 +1219,18 @@ export function ReaderView({
       {panel === 'contents' && (
         <ContentsDrawer
           title={book.title}
+          pdfDoc={pdfDoc}
+          theme={settings.theme}
+          pdfInkMode={settings.pdfInkMode}
           outline={outline}
           bookmarks={book.bookmarks}
+          highlights={highlights}
+          thumbnailCache={thumbCacheRef.current}
           currentPage={pageNumber}
           pageCount={pageCount}
           onJumpToPage={jumpToPdfPage}
           onRemoveBookmark={(p) => onRemoveBookmark(book.id, p)}
+          onRemoveHighlight={removeHighlight}
           onClose={() => setPanel('none')}
         />
       )}

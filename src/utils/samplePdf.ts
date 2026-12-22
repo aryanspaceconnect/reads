@@ -1,3 +1,5 @@
+import { ART_OF_WAR_CHAPTERS } from './artOfWarBook';
+
 /**
  * Minimal pure-TypeScript PDF 1.4 generator for bundled sample books.
  * Produces real, standards-compliant multi-page PDF binaries parsed directly
@@ -48,6 +50,64 @@ function wrapText(text: string, maxChars: number): string[] {
   }
   if (line) lines.push(line);
   return lines;
+}
+
+function paginateChapters(
+  chapters: Array<{ heading: string; paragraphs: string[] }>,
+  titlePageParagraphs: string[]
+): { pages: SamplePageContent[]; outline: Array<{ title: string; pageIndex: number }> } {
+  const pages: SamplePageContent[] = [{ paragraphs: titlePageParagraphs }];
+  const outline: Array<{ title: string; pageIndex: number }> = [{ title: 'Title Page', pageIndex: 0 }];
+
+  const minY = 72;
+  const startY = 612 - 76;
+  const maxChars = 50;
+  const lineStep = 16.5;
+  const paraGap = 10;
+
+  for (const chapter of chapters) {
+    outline.push({ title: chapter.heading, pageIndex: pages.length });
+    let currentParas: string[] = [];
+    let currentHeading: string | undefined = chapter.heading;
+    let y = startY - 26;
+
+    for (const rawPara of chapter.paragraphs) {
+      const wrapped = wrapText(rawPara, maxChars);
+      const needed = wrapped.length * lineStep + paraGap;
+      if (currentParas.length > 0 && y - needed < minY) {
+        pages.push({ heading: currentHeading, paragraphs: currentParas });
+        currentHeading = undefined;
+        currentParas = [];
+        y = startY;
+      }
+      // If a single long paragraph exceeds the whole page, split cleanly by wrapped lines
+      if (wrapped.length * lineStep > startY - minY - 30) {
+        let idx = 0;
+        while (idx < wrapped.length) {
+          const roomLines = Math.max(1, Math.floor((y - minY) / lineStep));
+          const slice = wrapped.slice(idx, idx + roomLines);
+          currentParas.push(slice.join(' '));
+          idx += slice.length;
+          y -= slice.length * lineStep + paraGap;
+          if (idx < wrapped.length) {
+            pages.push({ heading: currentHeading, paragraphs: currentParas });
+            currentHeading = undefined;
+            currentParas = [];
+            y = startY;
+          }
+        }
+      } else {
+        currentParas.push(rawPara);
+        y -= needed;
+      }
+    }
+
+    if (currentParas.length > 0) {
+      pages.push({ heading: currentHeading, paragraphs: currentParas });
+    }
+  }
+
+  return { pages, outline };
 }
 
 export function buildPdfBytes(spec: SampleBookSpec): Uint8Array {
@@ -197,7 +257,20 @@ export function buildPdfBytes(spec: SampleBookSpec): Uint8Array {
   return bytes;
 }
 
+const artOfWarPaginated = paginateChapters(ART_OF_WAR_CHAPTERS, [
+  'The complete thirteen chapters of Sun Tzu on strategy, restraint, and clarity, translated by Lionel Giles (1910).',
+  'Public domain edition included with reads.',
+]);
+
 export const SAMPLE_BOOKS: SampleBookSpec[] = [
+  {
+    key: 'the-art-of-war',
+    title: 'The Art of War',
+    author: 'Sun Tzu',
+    fileName: 'The Art of War.pdf',
+    pages: artOfWarPaginated.pages,
+    outline: artOfWarPaginated.outline,
+  },
   {
     key: 'on-quiet-reading',
     title: 'On Quiet Reading',
@@ -324,8 +397,14 @@ export const SAMPLE_BOOKS: SampleBookSpec[] = [
   },
 ];
 
+const sampleBytesCache = new Map<string, Uint8Array>();
+
 export function getSampleBookBytes(key: string): Uint8Array | null {
+  const cached = sampleBytesCache.get(key);
+  if (cached) return cached;
   const spec = SAMPLE_BOOKS.find((b) => b.key === key);
   if (!spec) return null;
-  return buildPdfBytes(spec);
+  const bytes = buildPdfBytes(spec);
+  sampleBytesCache.set(key, bytes);
+  return bytes;
 }

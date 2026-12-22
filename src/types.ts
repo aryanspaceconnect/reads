@@ -18,6 +18,27 @@ export interface BookmarkEntry {
   createdAt: number;
 }
 
+export type HighlightColor = 'amber' | 'sage' | 'slate';
+
+export interface HighlightEntry {
+  id: string;
+  page: number;
+  text: string;
+  color: HighlightColor;
+  createdAt: number;
+}
+
+export interface LookupSource {
+  title?: string;
+  url: string;
+}
+
+export interface LookupResult {
+  query: string;
+  summary: string;
+  sources: LookupSource[];
+}
+
 export interface BookRecord {
   id: string;
   title: string;
@@ -34,6 +55,7 @@ export interface BookRecord {
   isSample?: boolean;
   sampleKey?: string;
   isCloud?: boolean;
+  isArchived?: boolean;
   /** Optional rendered cover thumbnail data URL */
   coverDataUrl?: string;
 }

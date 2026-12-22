@@ -1,5 +1,5 @@
-import type { BookRecord, ReaderSettings, ThemeTone } from '../types';
-import { fetchCloudPdfBytes } from './apiClient';
+import type { BookRecord, HighlightEntry, ReaderSettings, ThemeTone } from '../types';
+import { fetchArchivedPdfBytes, fetchCloudPdfBytes } from './apiClient';
 import { SAMPLE_BOOKS, getSampleBookBytes } from './samplePdf';
 
 const BOOKS_KEY = 'reads_library_v1';
@@ -54,6 +54,9 @@ export async function savePdfBytes(id: string, bytes: Uint8Array): Promise<void>
 export async function loadPdfBytes(book: BookRecord): Promise<Uint8Array | null> {
   if (book.isSample && book.sampleKey) {
     return getSampleBookBytes(book.sampleKey);
+  }
+  if (book.isArchived) {
+    return fetchArchivedPdfBytes(book.id);
   }
   if (book.isCloud) {
     return fetchCloudPdfBytes(book.id);
@@ -124,6 +127,29 @@ export function createSampleRecords(): BookRecord[] {
   });
 }
 
+const DISMISSED_SAMPLES_KEY = 'reads_dismissed_samples_v1';
+
+export function loadDismissedSamples(): Set<string> {
+  try {
+    const raw = localStorage.getItem(DISMISSED_SAMPLES_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.filter((k): k is string => typeof k === 'string')) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+export function dismissSampleKey(sampleKey: string): void {
+  try {
+    const set = loadDismissedSamples();
+    set.add(sampleKey);
+    localStorage.setItem(DISMISSED_SAMPLES_KEY, JSON.stringify([...set]));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export function loadLibrary(): BookRecord[] {
   try {
     const raw = localStorage.getItem(BOOKS_KEY);
@@ -136,7 +162,20 @@ export function loadLibrary(): BookRecord[] {
     if (!Array.isArray(parsed)) {
       return createSampleRecords();
     }
-    return parsed as BookRecord[];
+    const existing = parsed as BookRecord[];
+    // Ensure newly added bundled public-domain classics appear even for returning readers
+    const dismissed = loadDismissedSamples();
+    const defaults = createSampleRecords();
+    const existingSampleKeys = new Set(existing.filter((b) => b.isSample && b.sampleKey).map((b) => b.sampleKey));
+    const missingSamples = defaults.filter(
+      (d) => d.sampleKey && !existingSampleKeys.has(d.sampleKey) && !dismissed.has(d.sampleKey)
+    );
+    if (missingSamples.length > 0) {
+      const merged = [...existing, ...missingSamples];
+      saveLibrary(merged);
+      return merged;
+    }
+    return existing;
   } catch {
     return createSampleRecords();
   }
@@ -211,6 +250,31 @@ export function loadCloudSyncEnabled(): boolean {
 export function saveCloudSyncEnabled(enabled: boolean): void {
   try {
     localStorage.setItem(CLOUD_SYNC_KEY, String(enabled));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+const HIGHLIGHTS_KEY = 'reads_highlights_v1';
+
+export function loadHighlights(bookId: string): HighlightEntry[] {
+  try {
+    const raw = localStorage.getItem(HIGHLIGHTS_KEY);
+    if (!raw) return [];
+    const map = JSON.parse(raw) as Record<string, HighlightEntry[]>;
+    const list = map?.[bookId];
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveHighlights(bookId: string, entries: HighlightEntry[]): void {
+  try {
+    const raw = localStorage.getItem(HIGHLIGHTS_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, HighlightEntry[]>) : {};
+    map[bookId] = entries;
+    localStorage.setItem(HIGHLIGHTS_KEY, JSON.stringify(map));
   } catch {
     // Ignore storage errors
   }

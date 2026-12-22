@@ -123,3 +123,31 @@ export async function extractPageBlocksFromDoc(doc: PDFDocumentProxy, pageNumber
     page.cleanup();
   }
 }
+
+export async function renderPageThumbnail(
+  doc: PDFDocumentProxy,
+  pageNumber: number,
+  targetWidth = 148
+): Promise<string | null> {
+  try {
+    const page = await doc.getPage(pageNumber);
+    try {
+      const baseViewport = page.getViewport({ scale: 1 });
+      const scale = Math.max(0.12, targetWidth / Math.max(1, baseViewport.width));
+      const viewport = page.getViewport({ scale });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.ceil(viewport.width));
+      canvas.height = Math.max(1, Math.ceil(viewport.height));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvas, canvasContext: ctx, viewport }).promise;
+      return canvas.toDataURL('image/jpeg', 0.72);
+    } finally {
+      page.cleanup();
+    }
+  } catch {
+    return null;
+  }
+}

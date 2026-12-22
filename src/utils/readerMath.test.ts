@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   THEMES,
   clampPage,
+  computePopoverPosition,
   computeProgressPercent,
   deriveBookTitle,
   extractPageReflowBlocks,
@@ -116,3 +117,37 @@ test('buildPdfBytes generates valid PDF 1.4 documents for bundled samples', () =
     assert.ok(text.includes(`/Count ${sample.pages.length}`), `${sample.key} page count matches`);
   }
 });
+
+test('the-art-of-war sample includes all 13 chapters and title outline entry', () => {
+  const artOfWar = SAMPLE_BOOKS.find((b) => b.key === 'the-art-of-war');
+  assert.ok(artOfWar, 'the-art-of-war sample must exist');
+  assert.ok(artOfWar.pages.length >= 20, `expected full book (>=20 pages), got ${artOfWar.pages.length}`);
+  assert.equal(artOfWar.outline?.length, 14, 'expected Title Page + 13 chapters in outline');
+});
+
+test('computePopoverPosition never overlaps anchor rect and clamps within viewport margins', () => {
+  // Plenty of space above -> places strictly above
+  const above = computePopoverPosition({
+    anchor: { left: 300, top: 400, right: 460, bottom: 424 },
+    popoverWidth: 280,
+    popoverHeight: 140,
+    viewportWidth: 900,
+    viewportHeight: 800,
+  });
+  assert.equal(above.side, 'above');
+  assert.ok(above.top + 140 <= 400, 'popover bottom must stay above selection top');
+  assert.ok(above.left >= 12 && above.left + 280 <= 888, 'popover stays inside horizontal margins');
+
+  // Tight near top edge -> flips strictly below
+  const below = computePopoverPosition({
+    anchor: { left: 20, top: 84, right: 180, bottom: 108 },
+    popoverWidth: 320,
+    popoverHeight: 160,
+    viewportWidth: 390,
+    viewportHeight: 844,
+  });
+  assert.equal(below.side, 'below');
+  assert.ok(below.top >= 108, 'popover top must stay below selection bottom');
+  assert.ok(below.left >= 12 && below.left + 320 <= 378, 'mobile popover stays inside viewport');
+});
+

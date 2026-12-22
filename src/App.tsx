@@ -3,14 +3,24 @@ import { onAuthStateChanged, type User } from 'firebase/auth';
 import type { BookRecord, ReaderSettings } from './types';
 import { auth, logOut, signInWithGoogle } from './firebase';
 import {
+  changeArchivePassword,
   deleteCloudBook,
+  fetchArchivedBooks,
+  fetchArchiveStatus,
   fetchCloudBooks,
   fetchCloudPreferences,
   fetchServerMe,
+  lockArchive,
   markCloudBookOpened,
+  moveBookToArchive,
   patchCloudBookBookmarks,
   patchCloudBookProgress,
+  renameCloudBook,
+  restoreBookFromArchive,
   saveCloudPreferences,
+  setArchiveSessionToken,
+  setupArchivePassword,
+  unlockArchive,
   uploadCloudPdf,
 } from './utils/apiClient';
 import { isDarkTheme, toggleBookmarkList, toggleThemePolarity } from './utils/readerMath';
@@ -18,6 +28,7 @@ import { inspectPdf } from './utils/pdfEngine';
 import {
   createSampleRecords,
   deletePdfBytes,
+  dismissSampleKey,
   loadCloudSyncEnabled,
   loadLastPolarities,
   loadLibrary,
@@ -32,6 +43,7 @@ import {
 import { SvgToneFilters } from './components/SvgToneFilters';
 import { LibraryView } from './components/LibraryView';
 import { ReaderView } from './components/ReaderView';
+import { ArchiveDialog } from './components/ArchiveDialog';
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -46,6 +58,16 @@ export default function App() {
   const [isImporting, setIsImporting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  // Server-enforced password-protected Archive state (unlock token stays in memory only)
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [archiveConfigured, setArchiveConfigured] = useState(false);
+  const [archiveUnlocked, setArchiveUnlocked] = useState(false);
+  const [archiveCount, setArchiveCount] = useState(0);
+  const [archivedBooks, setArchivedBooks] = useState<BookRecord[]>([]);
+  const [archiveLoading, setArchiveLoading] = useState(false);
+  const [archiveError, setArchiveError] = useState<string | null>(null);
+  const [pendingArchiveBook, setPendingArchiveBook] = useState<BookRecord | null>(null);
+
   const polaritiesRef = useRef(loadLastPolarities());
   const progressTimerRef = useRef<number | null>(null);
   const prefsTimerRef = useRef<number | null>(null);
@@ -55,10 +77,17 @@ export default function App() {
   const refreshCloudLibrary = useCallback(async (syncPrefs: boolean) => {
     try {
       await fetchServerMe();
-      const [cloudBooks, cloudPrefs] = await Promise.all([
+      const [cloudBooks, cloudPrefs, arcStatus] = await Promise.all([
         fetchCloudBooks(),
         syncPrefs ? fetchCloudPreferences() : Promise.resolve(null),
+        fetchArchiveStatus().catch(() => null),
       ]);
+
+      if (arcStatus) {
+        setArchiveConfigured(arcStatus.configured);
+        setArchiveUnlocked(arcStatus.unlocked);
+        setArchiveCount(arcStatus.count);
+      }
 
       if (syncPrefs) {
         cloudPrefsLoadedRef.current = true;
@@ -89,6 +118,11 @@ export default function App() {
 
       if (!nextUser) {
         cloudPrefsLoadedRef.current = false;
+        setArchiveSessionToken(null);
+        setArchiveUnlocked(false);
+        setArchiveConfigured(false);
+        setArchiveCount(0);
+        setArchivedBooks([]);
         setBooks((prev) => {
           const localOnly = prev.filter((b) => !b.isCloud);
           const hasSample = localOnly.some((b) => b.isSample);
@@ -332,10 +366,12 @@ export default function App() {
   const handleRemoveBook = useCallback(
     async (id: string) => {
       const target = books.find((b) => b.id === id);
-      if (!target || target.isSample) return;
+      if (!target) return;
 
       try {
-        if (target.isCloud && user) {
+        if (target.isSample && target.sampleKey) {
+          dismissSampleKey(target.sampleKey);
+        } else if (target.isCloud && user) {
           await deleteCloudBook(id);
         } else {
           await deletePdfBytes(id);
@@ -420,8 +456,201 @@ export default function App() {
     [user, cloudSyncEnabled]
   );
 
+  const loadArchiveStateAndBooks = useCallback(async () => {
+    if (!user) return;
+    setArchiveLoading(true);
+    setArchiveError(null);
+    try {
+      const status = await fetchArchiveStatus();
+      setArchiveConfigured(status.configured);
+      setArchiveUnlocked(status.unlocked);
+      setArchiveCount(status.count);
+      if (status.unlocked) {
+        const list = await fetchArchivedBooks();
+        setArchivedBooks(list);
+      } else {
+        setArchivedBooks([]);
+      }
+    } catch (err) {
+      setArchiveError(err instanceof Error ? err.message : 'Could not check archive.');
+    } finally {
+      setArchiveLoading(false);
+    }
+  }, [user]);
+
+  const handleOpenArchive = useCallback(() => {
+    setArchiveError(null);
+    setPendingArchiveBook(null);
+    setArchiveOpen(true);
+    if (user) {
+      void loadArchiveStateAndBooks();
+    }
+  }, [user, loadArchiveStateAndBooks]);
+
+  const performArchiveMove = useCallback(
+    async (book: BookRecord) => {
+      if (!user) return;
+      let targetCloudId = book.id;
+      if (!book.isCloud) {
+        const bytes = await loadPdfBytes(book);
+        if (!bytes) throw new Error('Could not read local PDF bytes.');
+        const created = await uploadCloudPdf({
+          bytes,
+          fileName: book.fileName,
+          title: book.title,
+          author: book.author,
+          pageCount: book.pageCount,
+        });
+        targetCloudId = created.id;
+        if (book.isSample && book.sampleKey) {
+          dismissSampleKey(book.sampleKey);
+        } else {
+          await deletePdfBytes(book.id);
+        }
+      }
+      await moveBookToArchive(targetCloudId);
+      setBooks((prev) => prev.filter((b) => b.id !== book.id));
+      const updated = await fetchArchivedBooks();
+      setArchivedBooks(updated);
+      setArchiveCount(updated.length);
+      if (activeBookId === book.id) setActiveBookId(null);
+    },
+    [user, activeBookId]
+  );
+
+  const handleRequestArchiveBook = useCallback(
+    async (book: BookRecord) => {
+      setErrorMessage(null);
+      setArchiveError(null);
+      if (!user) {
+        setPendingArchiveBook(book);
+        setArchiveOpen(true);
+        return;
+      }
+      if (!archiveConfigured || !archiveUnlocked) {
+        setPendingArchiveBook(book);
+        setArchiveOpen(true);
+        await loadArchiveStateAndBooks();
+        return;
+      }
+      try {
+        await performArchiveMove(book);
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Could not archive book.');
+      }
+    },
+    [user, archiveConfigured, archiveUnlocked, loadArchiveStateAndBooks, performArchiveMove]
+  );
+
+  const handleSetupArchivePassword = useCallback(
+    async (password: string) => {
+      setArchiveError(null);
+      try {
+        await setupArchivePassword(password);
+        setArchiveConfigured(true);
+        setArchiveUnlocked(true);
+        if (pendingArchiveBook) {
+          const target = pendingArchiveBook;
+          setPendingArchiveBook(null);
+          await performArchiveMove(target);
+          setArchiveOpen(false);
+        } else {
+          const list = await fetchArchivedBooks();
+          setArchivedBooks(list);
+        }
+      } catch (err) {
+        setArchiveError(err instanceof Error ? err.message : 'Could not save password.');
+      }
+    },
+    [pendingArchiveBook, performArchiveMove]
+  );
+
+  const handleUnlockArchive = useCallback(
+    async (password: string) => {
+      setArchiveError(null);
+      try {
+        await unlockArchive(password);
+        setArchiveUnlocked(true);
+        if (pendingArchiveBook) {
+          const target = pendingArchiveBook;
+          setPendingArchiveBook(null);
+          await performArchiveMove(target);
+          setArchiveOpen(false);
+        } else {
+          const list = await fetchArchivedBooks();
+          setArchivedBooks(list);
+          setArchiveCount(list.length);
+        }
+      } catch (err) {
+        setArchiveError(err instanceof Error ? err.message : 'Incorrect password.');
+      }
+    },
+    [pendingArchiveBook, performArchiveMove]
+  );
+
+  const handleLockArchive = useCallback(async () => {
+    await lockArchive();
+    setArchiveUnlocked(false);
+    setArchivedBooks([]);
+    setActiveBookId((curr) => {
+      if (curr && archivedBooks.some((b) => b.id === curr)) return null;
+      return curr;
+    });
+  }, [archivedBooks]);
+
+  const handleChangeArchivePassword = useCallback(async (currentPw: string, newPw: string) => {
+    setArchiveError(null);
+    try {
+      await changeArchivePassword(currentPw, newPw);
+    } catch (err) {
+      setArchiveError(err instanceof Error ? err.message : 'Could not update password.');
+    }
+  }, []);
+
+  const handleRestoreArchivedBook = useCallback(async (bookId: string) => {
+    setArchiveError(null);
+    try {
+      await restoreBookFromArchive(bookId);
+      const restored = archivedBooks.find((b) => b.id === bookId);
+      setArchivedBooks((prev) => prev.filter((b) => b.id !== bookId));
+      setArchiveCount((c) => Math.max(0, c - 1));
+      if (restored) {
+        setBooks((prev) => [{ ...restored, isArchived: false, isCloud: true }, ...prev]);
+      } else {
+        await refreshCloudLibrary(false);
+      }
+    } catch (err) {
+      setArchiveError(err instanceof Error ? err.message : 'Could not restore book.');
+    }
+  }, [archivedBooks, refreshCloudLibrary]);
+
+  const handleDeleteArchivedBook = useCallback(async (bookId: string) => {
+    setArchiveError(null);
+    try {
+      await deleteCloudBook(bookId);
+      setArchivedBooks((prev) => prev.filter((b) => b.id !== bookId));
+      setArchiveCount((c) => Math.max(0, c - 1));
+    } catch (err) {
+      setArchiveError(err instanceof Error ? err.message : 'Could not delete book.');
+    }
+  }, []);
+
+  const handleRenameBook = useCallback(
+    async (bookId: string, title: string) => {
+      const target = books.find((b) => b.id === bookId);
+      if (!target || target.isSample) return;
+      setBooks((prev) => prev.map((b) => (b.id === bookId ? { ...b, title } : b)));
+      if (target.isCloud && user) {
+        await renameCloudBook(bookId, title).catch(() => undefined);
+      }
+    },
+    [books, user]
+  );
+
   const activeBook = activeBookId
-    ? books.find((b) => b.id === activeBookId) ?? null
+    ? books.find((b) => b.id === activeBookId) ??
+      archivedBooks.find((b) => b.id === activeBookId) ??
+      null
     : null;
 
   return (
@@ -445,6 +674,7 @@ export default function App() {
           user={user}
           authReady={authReady}
           cloudSyncEnabled={cloudSyncEnabled}
+          archiveCount={archiveCount}
           isSigningIn={isSigningIn}
           isImporting={isImporting}
           syncingBookId={syncingBookId}
@@ -454,10 +684,39 @@ export default function App() {
           onSignOut={() => void handleSignOut()}
           onToggleCloudSync={handleToggleCloudSync}
           onSyncBookToCloud={(id) => void handleSyncBookToCloud(id)}
+          onOpenArchive={handleOpenArchive}
+          onRequestArchiveBook={(b) => void handleRequestArchiveBook(b)}
+          onRenameBook={(id, t) => void handleRenameBook(id, t)}
           onToggleTheme={handleToggleTheme}
           onImportFile={(f) => void handleImportFile(f)}
           onOpenBook={handleOpenBook}
           onRemoveBook={(id) => void handleRemoveBook(id)}
+        />
+      )}
+
+      {archiveOpen && (
+        <ArchiveDialog
+          isSignedIn={Boolean(user)}
+          configured={archiveConfigured}
+          unlocked={archiveUnlocked}
+          archiveCount={archiveCount}
+          archivedBooks={archivedBooks}
+          isLoading={archiveLoading}
+          pendingArchiveBookTitle={pendingArchiveBook?.title ?? null}
+          errorMessage={archiveError}
+          onSignIn={() => void handleSignIn()}
+          onSetupPassword={handleSetupArchivePassword}
+          onUnlock={handleUnlockArchive}
+          onLock={handleLockArchive}
+          onChangePassword={handleChangeArchivePassword}
+          onOpenBook={(b) => setActiveBookId(b.id)}
+          onRestoreBook={handleRestoreArchivedBook}
+          onDeleteBook={handleDeleteArchivedBook}
+          onClose={() => {
+            setArchiveOpen(false);
+            setPendingArchiveBook(null);
+            setArchiveError(null);
+          }}
         />
       )}
     </>

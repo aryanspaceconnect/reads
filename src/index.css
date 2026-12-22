@@ -242,6 +242,140 @@ input[type="range"].reads-slider::-moz-range-thumb {
   animation: reads-backdrop-in 180ms ease-out both;
 }
 
+/* Long-press callout suppression for custom book context menu */
+.no-callout {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Muted, eye-friendly highlight swatches */
+:root,
+[data-theme="night"],
+[data-theme="charcoal"] {
+  --hl-amber: rgba(196, 158, 92, 0.28);
+  --hl-amber-dot: #c49e5c;
+  --hl-sage: rgba(124, 158, 130, 0.28);
+  --hl-sage-dot: #7c9e82;
+  --hl-slate: rgba(132, 152, 174, 0.3);
+  --hl-slate-dot: #8498ae;
+}
+
+[data-theme="paper"],
+[data-theme="sepia"] {
+  --hl-amber: rgba(188, 146, 68, 0.28);
+  --hl-amber-dot: #b58939;
+  --hl-sage: rgba(94, 138, 102, 0.26);
+  --hl-sage-dot: #5e8a66;
+  --hl-slate: rgba(98, 124, 152, 0.26);
+  --hl-slate-dot: #627c98;
+}
+
+/* Smooth directional page turn animations for PDF Page mode */
+@keyframes reads-page-in-next {
+  0% {
+    opacity: 0.15;
+    transform: translate3d(44px, 0, 0) scale(0.992);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes reads-page-in-prev {
+  0% {
+    opacity: 0.15;
+    transform: translate3d(-44px, 0, 0) scale(0.992);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes reads-page-out-next {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-48px, 0, 0) scale(0.985);
+  }
+}
+
+@keyframes reads-page-out-prev {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(48px, 0, 0) scale(0.985);
+  }
+}
+
+.page-in-next {
+  animation: reads-page-in-next 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.page-in-prev {
+  animation: reads-page-in-prev 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.page-out-next {
+  animation: reads-page-out-next 300ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.page-out-prev {
+  animation: reads-page-out-prev 300ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* pdf.js v6 selectable transparent textLayer overlay */
+.reads-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  text-align: initial;
+  line-height: 1;
+  letter-spacing: normal;
+  word-spacing: normal;
+  -webkit-text-size-adjust: none;
+  text-size-adjust: none;
+  transform-origin: 0 0;
+  user-select: text;
+  -webkit-user-select: text;
+  z-index: 2;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor, 1) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.reads-text-layer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.reads-text-layer ::selection {
+  background: var(--hl-amber);
+  color: transparent;
+}
+
+.reads-text-layer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  user-select: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

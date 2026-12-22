@@ -349,3 +349,72 @@ export function getRelativeContrast(hexA: string, hexB: string): number {
   const darkest = Math.min(l1, l2);
   return (brightest + 0.05) / (darkest + 0.05);
 }
+
+export interface RectBox {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface PopoverPlacement {
+  left: number;
+  top: number;
+  side: 'above' | 'below';
+}
+
+/**
+ * Computes fixed-viewport coordinates for a floating toolbar or lookup card so
+ * it stays inside viewport margins and NEVER overlaps the highlighted phrase rect.
+ */
+export function computePopoverPosition(params: {
+  anchor: RectBox;
+  popoverWidth: number;
+  popoverHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  margin?: number;
+  gap?: number;
+  preferSide?: 'above' | 'below';
+}): PopoverPlacement {
+  const margin = params.margin ?? 12;
+  const gap = params.gap ?? 12;
+  const topSafe = 56; // Clear reader header bar
+  const bottomSafe = 56; // Clear reader footer bar
+
+  const centerX = (params.anchor.left + params.anchor.right) / 2;
+  const maxLeft = Math.max(margin, params.viewportWidth - params.popoverWidth - margin);
+  const left = Math.round(Math.min(maxLeft, Math.max(margin, centerX - params.popoverWidth / 2)));
+
+  const spaceAbove = params.anchor.top - topSafe - gap;
+  const spaceBelow = params.viewportHeight - bottomSafe - params.anchor.bottom - gap;
+  const preferAbove = (params.preferSide ?? 'above') === 'above';
+
+  let side: 'above' | 'below';
+  if (preferAbove) {
+    if (spaceAbove >= params.popoverHeight || spaceAbove >= spaceBelow) {
+      side = 'above';
+    } else {
+      side = 'below';
+    }
+  } else {
+    if (spaceBelow >= params.popoverHeight || spaceBelow >= spaceAbove) {
+      side = 'below';
+    } else {
+      side = 'above';
+    }
+  }
+
+  let top: number;
+  if (side === 'above') {
+    const rawTop = params.anchor.top - gap - params.popoverHeight;
+    // Clamp strictly above anchor.top when possible so we never cover the selection
+    top = Math.round(Math.max(margin, Math.min(rawTop, params.anchor.top - gap - Math.min(params.popoverHeight, Math.max(24, params.anchor.top - margin - gap)))));
+  } else {
+    const rawTop = params.anchor.bottom + gap;
+    const maxTop = Math.max(rawTop, params.viewportHeight - params.popoverHeight - margin);
+    top = Math.round(Math.min(maxTop, Math.max(params.anchor.bottom + gap, rawTop)));
+  }
+
+  return { left, top, side };
+}

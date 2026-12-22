@@ -16,7 +16,8 @@ import {
   validatePdfBuffer,
   validatePreferencesPayload,
   MAX_PAGE_COUNT,
-} from './src/utils/serverValidation';
+} from './src/utils/serverValidation.ts';
+import { GoogleGenAI } from '@google/genai';
 import {
   FirestoreRestError,
   fsCommitWrite,
@@ -24,7 +25,51 @@ import {
   fsGetDoc,
   fsListDocs,
   type FirestoreConfig,
-} from './server/firestoreRest';
+} from './server/firestoreRest.ts';
+import {
+  derivePasswordHash,
+  issueArchiveSession,
+  readArchiveState,
+  resolveConfinedArchivePdfPath,
+  revokeAllUserArchiveSessions,
+  revokeArchiveSession,
+  validateArchivePasswordFormat,
+  verifyArchivePasswordAndUpdateLockout,
+  verifyArchiveSession,
+  writeArchiveState,
+} from './server/archiveStore.ts';
+
+const geminiApiKey = process.env.GEMINI_API_KEY?.trim() || '';
+const aiClient = geminiApiKey
+  ? new GoogleGenAI({
+      apiKey: geminiApiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    })
+  : null;
+
+const lookupRateMap = new Map<string, { count: number; resetAt: number }>();
+
+function checkLookupRateLimit(key: string): boolean {
+  const now = Date.now();
+  const entry = lookupRateMap.get(key);
+  if (!entry || entry.resetAt <= now) {
+    lookupRateMap.set(key, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  if (entry.count >= 25) return false;
+  entry.count += 1;
+  return true;
+}
+
+function isSafeHttpUrl(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -181,13 +226,19 @@ async function startServer() {
     }
   });
 
-  // List authenticated user's cloud books
+  // List authenticated user's active (non-archived) cloud books
   app.get('/api/books', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const user = req.user!;
       await ensureUserProfileDoc(user);
-      const docs = await fsListDocs(firebaseConfig, user.idToken, `users/${user.uid}/books`, 100);
-      const books = docs.map((d) => mapBookResponse(d.id, d.data));
+      const [docs, archiveState] = await Promise.all([
+        fsListDocs(firebaseConfig, user.idToken, `users/${user.uid}/books`, 100),
+        readArchiveState(DATA_ROOT, user.uid),
+      ]);
+      const archivedSet = new Set(archiveState.archivedIds);
+      const books = docs
+        .filter((d) => !archivedSet.has(d.id))
+        .map((d) => mapBookResponse(d.id, d.data));
       res.json({ books });
     } catch (err) {
       handleApiError(res, err);
@@ -283,6 +334,12 @@ async function startServer() {
         return;
       }
 
+      const archiveState = await readArchiveState(DATA_ROOT, user.uid);
+      if (archiveState.archivedIds.includes(bookId)) {
+        res.status(403).json({ error: 'This book is locked in Archive.' });
+        return;
+      }
+
       const filePath = resolveConfinedPdfPath(DATA_ROOT, user.uid, bookId);
       const stat = await fsp.stat(filePath).catch(() => null);
       if (!stat || !stat.isFile()) {
@@ -321,6 +378,15 @@ async function startServer() {
       const doc = await fsGetDoc(firebaseConfig, user.idToken, `users/${user.uid}/books/${bookId}`);
       if (!doc || doc.data.ownerId !== user.uid) {
         res.status(404).json({ error: 'Book not found.' });
+        return;
+      }
+
+      const archiveState = await readArchiveState(DATA_ROOT, user.uid);
+      if (
+        archiveState.archivedIds.includes(bookId) &&
+        !verifyArchiveSession(user.uid, req.headers['x-archive-token'])
+      ) {
+        res.status(403).json({ error: 'Unlock Archive to modify this book.' });
         return;
       }
 
@@ -376,9 +442,25 @@ async function startServer() {
         return;
       }
 
+      const archiveState = await readArchiveState(DATA_ROOT, user.uid);
+      const isArchived = archiveState.archivedIds.includes(bookId);
+      if (isArchived && !verifyArchiveSession(user.uid, req.headers['x-archive-token'])) {
+        res.status(403).json({ error: 'Unlock Archive to delete this book.' });
+        return;
+      }
+
       await fsDeleteDoc(firebaseConfig, user.idToken, `users/${user.uid}/books/${bookId}`);
-      const filePath = resolveConfinedPdfPath(DATA_ROOT, user.uid, bookId);
-      await fsp.unlink(filePath).catch(() => undefined);
+      const activePath = resolveConfinedPdfPath(DATA_ROOT, user.uid, bookId);
+      const archivePath = resolveConfinedArchivePdfPath(DATA_ROOT, user.uid, bookId);
+      await fsp.unlink(activePath).catch(() => undefined);
+      await fsp.unlink(archivePath).catch(() => undefined);
+
+      if (isArchived) {
+        await writeArchiveState(DATA_ROOT, user.uid, {
+          ...archiveState,
+          archivedIds: archiveState.archivedIds.filter((id) => id !== bookId),
+        });
+      }
 
       res.json({ ok: true });
     } catch (err) {
@@ -423,6 +505,342 @@ async function startServer() {
       res.json({ ok: true });
     } catch (err) {
       handleApiError(res, err);
+    }
+  });
+
+  // --- Password-Protected Server Archive (zero backdoor) ---
+
+  app.get('/api/archive/status', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      const state = await readArchiveState(DATA_ROOT, user.uid);
+      const unlocked = verifyArchiveSession(user.uid, req.headers['x-archive-token']);
+      res.json({
+        configured: Boolean(state.passwordHash && state.passwordSalt),
+        unlocked,
+        count: state.archivedIds.length,
+      });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  app.post('/api/archive/setup', requireAuth, express.json({ limit: '8kb' }), async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      const state = await readArchiveState(DATA_ROOT, user.uid);
+      if (state.passwordHash && state.passwordSalt) {
+        res.status(409).json({ error: 'Archive password is already set.' });
+        return;
+      }
+      const checked = validateArchivePasswordFormat(req.body?.password);
+      if (!checked.ok) {
+        res.status(400).json({ error: checked.error });
+        return;
+      }
+      const salt = crypto.randomBytes(16).toString('hex');
+      const hash = await derivePasswordHash(checked.value, salt);
+      await writeArchiveState(DATA_ROOT, user.uid, {
+        ...state,
+        passwordSalt: salt,
+        passwordHash: hash,
+        failedAttempts: 0,
+        lockedUntil: 0,
+      });
+      const archiveToken = issueArchiveSession(user.uid);
+      res.status(201).json({ archiveToken });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  app.post('/api/archive/unlock', requireAuth, express.json({ limit: '8kb' }), async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      if (!password) {
+        res.status(400).json({ error: 'Enter your archive password.' });
+        return;
+      }
+      const result = await verifyArchivePasswordAndUpdateLockout(DATA_ROOT, user.uid, password);
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error, retryAfterSec: result.retryAfterSec });
+        return;
+      }
+      const archiveToken = issueArchiveSession(user.uid);
+      res.json({ archiveToken });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  app.post('/api/archive/lock', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    revokeArchiveSession(user.uid, req.headers['x-archive-token']);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/archive/password', requireAuth, express.json({ limit: '8kb' }), async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+      const verified = await verifyArchivePasswordAndUpdateLockout(DATA_ROOT, user.uid, currentPassword);
+      if (!verified.ok) {
+        res.status(verified.status).json({ error: verified.error, retryAfterSec: verified.retryAfterSec });
+        return;
+      }
+      const checked = validateArchivePasswordFormat(req.body?.newPassword);
+      if (!checked.ok) {
+        res.status(400).json({ error: checked.error });
+        return;
+      }
+      const state = await readArchiveState(DATA_ROOT, user.uid);
+      const salt = crypto.randomBytes(16).toString('hex');
+      const hash = await derivePasswordHash(checked.value, salt);
+      await writeArchiveState(DATA_ROOT, user.uid, {
+        ...state,
+        passwordSalt: salt,
+        passwordHash: hash,
+        failedAttempts: 0,
+        lockedUntil: 0,
+      });
+      revokeAllUserArchiveSessions(user.uid);
+      const archiveToken = issueArchiveSession(user.uid);
+      res.json({ archiveToken });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  // List archived books (strictly requires verified unlocked archive token)
+  app.get('/api/archive/books', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      if (!verifyArchiveSession(user.uid, req.headers['x-archive-token'])) {
+        res.status(403).json({ error: 'Archive is locked.' });
+        return;
+      }
+      const [docs, state] = await Promise.all([
+        fsListDocs(firebaseConfig, user.idToken, `users/${user.uid}/books`, 100),
+        readArchiveState(DATA_ROOT, user.uid),
+      ]);
+      const archivedSet = new Set(state.archivedIds);
+      const books = docs
+        .filter((d) => archivedSet.has(d.id))
+        .map((d) => ({ ...mapBookResponse(d.id, d.data), isArchived: true }));
+      res.json({ books });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  // Move an active cloud book into the locked server Archive (moves binary into /archive/)
+  app.post('/api/archive/books/:id', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      const bookId = String(req.params.id ?? '');
+      if (!isValidResourceId(bookId)) {
+        res.status(400).json({ error: 'Invalid book ID.' });
+        return;
+      }
+      const state = await readArchiveState(DATA_ROOT, user.uid);
+      if (!state.passwordHash || !state.passwordSalt) {
+        res.status(409).json({ error: 'Set an archive password first.' });
+        return;
+      }
+      if (!verifyArchiveSession(user.uid, req.headers['x-archive-token'])) {
+        res.status(403).json({ error: 'Unlock Archive before moving books.' });
+        return;
+      }
+      const doc = await fsGetDoc(firebaseConfig, user.idToken, `users/${user.uid}/books/${bookId}`);
+      if (!doc || doc.data.ownerId !== user.uid) {
+        res.status(404).json({ error: 'Book not found.' });
+        return;
+      }
+
+      const activePath = resolveConfinedPdfPath(DATA_ROOT, user.uid, bookId);
+      const archivePath = resolveConfinedArchivePdfPath(DATA_ROOT, user.uid, bookId);
+      await fsp.mkdir(path.dirname(archivePath), { recursive: true, mode: 0o700 });
+
+      const activeExists = await fsp.stat(activePath).then((s) => s.isFile()).catch(() => false);
+      if (activeExists) {
+        await fsp.rename(activePath, archivePath);
+      }
+
+      if (!state.archivedIds.includes(bookId)) {
+        await writeArchiveState(DATA_ROOT, user.uid, {
+          ...state,
+          archivedIds: [...state.archivedIds, bookId],
+        });
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  // Restore an archived book back to the regular library
+  app.post('/api/archive/restore/:id', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      if (!verifyArchiveSession(user.uid, req.headers['x-archive-token'])) {
+        res.status(403).json({ error: 'Archive is locked.' });
+        return;
+      }
+      const bookId = String(req.params.id ?? '');
+      if (!isValidResourceId(bookId)) {
+        res.status(400).json({ error: 'Invalid book ID.' });
+        return;
+      }
+      const state = await readArchiveState(DATA_ROOT, user.uid);
+      if (!state.archivedIds.includes(bookId)) {
+        res.status(404).json({ error: 'Archived book not found.' });
+        return;
+      }
+
+      const activePath = resolveConfinedPdfPath(DATA_ROOT, user.uid, bookId);
+      const archivePath = resolveConfinedArchivePdfPath(DATA_ROOT, user.uid, bookId);
+      await fsp.mkdir(path.dirname(activePath), { recursive: true, mode: 0o700 });
+
+      const archivedExists = await fsp.stat(archivePath).then((s) => s.isFile()).catch(() => false);
+      if (archivedExists) {
+        await fsp.rename(archivePath, activePath);
+      }
+
+      await writeArchiveState(DATA_ROOT, user.uid, {
+        ...state,
+        archivedIds: state.archivedIds.filter((id) => id !== bookId),
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  // Stream an archived PDF binary ONLY when archive session token is verified
+  app.get('/api/archive/books/:id/file', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      if (!verifyArchiveSession(user.uid, req.headers['x-archive-token'])) {
+        res.status(403).json({ error: 'Archive is locked.' });
+        return;
+      }
+      const bookId = String(req.params.id ?? '');
+      if (!isValidResourceId(bookId)) {
+        res.status(400).json({ error: 'Invalid book ID.' });
+        return;
+      }
+      const state = await readArchiveState(DATA_ROOT, user.uid);
+      if (!state.archivedIds.includes(bookId)) {
+        res.status(404).json({ error: 'Archived book not found.' });
+        return;
+      }
+      const doc = await fsGetDoc(firebaseConfig, user.idToken, `users/${user.uid}/books/${bookId}`);
+      if (!doc || doc.data.ownerId !== user.uid) {
+        res.status(404).json({ error: 'Archived book not found.' });
+        return;
+      }
+      const archivePath = resolveConfinedArchivePdfPath(DATA_ROOT, user.uid, bookId);
+      const stat = await fsp.stat(archivePath).catch(() => null);
+      if (!stat || !stat.isFile()) {
+        res.status(404).json({ error: 'Archived PDF file not found.' });
+        return;
+      }
+      const safeDownloadName = sanitizeFileName(String(doc.data.fileName ?? 'document.pdf')).replace(/"/g, '');
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Content-Disposition', `inline; filename="${safeDownloadName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+
+      const stream = fs.createReadStream(archivePath);
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).json({ error: 'Failed to read archived PDF.' });
+        else res.end();
+      });
+      stream.pipe(res);
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  // --- Minimal Phrase Lookup (grounded web search, concise pure reference) ---
+  app.post('/api/lookup', express.json({ limit: '8kb' }), async (req, res) => {
+    const rateKey = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'anon').split(',')[0].trim();
+    if (!checkLookupRateLimit(rateKey)) {
+      res.status(429).json({ error: 'Too many lookups. Wait a moment.' });
+      return;
+    }
+
+    const rawQuery = typeof req.body?.query === 'string' ? req.body.query : '';
+    const query = rawQuery.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
+    if (!query) {
+      res.status(400).json({ error: 'Select a word or phrase to look up.' });
+      return;
+    }
+
+    const rawContext = typeof req.body?.context === 'string' ? req.body.context : '';
+    const context = rawContext.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 320);
+
+    if (!aiClient) {
+      res.status(503).json({ error: 'Search service is not configured.' });
+      return;
+    }
+
+    try {
+      const prompt = context
+        ? `Term or phrase: "${query}"\nContext from book: "${context}"`
+        : `Term or phrase: "${query}"`;
+
+      const interaction = await aiClient.interactions.create({
+        model: 'gemini-helium',
+        system_instruction:
+          'You are a minimalist reference dictionary and encyclopedia lookup. Return a crisp, neutral, factual explanation of the term or phrase in 2 short sentences maximum (under 55 words). Never greet, never mention AI, never use markdown formatting, headings, bullet lists, or follow-up questions.',
+        input: prompt,
+        tools: [{ type: 'google_search' }],
+        store: false,
+      });
+
+      const summary = (interaction.output_text ?? '').replace(/\s+/g, ' ').trim();
+      const seen = new Set<string>();
+      const sources: Array<{ title?: string; url: string }> = [];
+      for (const step of interaction.steps ?? []) {
+        if (step.type === 'model_output') {
+          for (const block of step.content ?? []) {
+            if (block.type === 'text') {
+              for (const ann of block.annotations ?? []) {
+                if (ann.type === 'url_citation' && isSafeHttpUrl(ann.url) && !seen.has(ann.url)) {
+                  seen.add(ann.url);
+                  sources.push({
+                    url: ann.url,
+                    title: typeof ann.title === 'string' ? ann.title.slice(0, 80) : undefined,
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (!summary) {
+        res.status(502).json({ error: 'No summary returned for this selection.' });
+        return;
+      }
+
+      res.json({
+        query,
+        summary,
+        sources: sources.slice(0, 3),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = typeof (err as { status?: unknown })?.status === 'number' ? (err as { status: number }).status : 0;
+      console.error('[reads-server] lookup error:', msg);
+      if (status === 429 || /\b429\b|quota|rate limit/i.test(msg)) {
+        res.status(429).json({ error: 'Search limit reached right now. Try again shortly.' });
+        return;
+      }
+      res.status(502).json({ error: 'Search lookup failed. Please try again.' });
     }
   });
 
