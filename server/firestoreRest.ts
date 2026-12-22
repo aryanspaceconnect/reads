@@ -90,10 +90,27 @@ function encodeFields(obj: Record<string, unknown>): Record<string, FsValue> {
 
 export class FirestoreRestError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  grpcStatus?: string;
+  constructor(status: number, message: string, grpcStatus?: string) {
     super(message);
     this.status = status;
+    this.grpcStatus = grpcStatus;
   }
+}
+
+async function toFirestoreError(res: Response, fallbackLabel: string): Promise<FirestoreRestError> {
+  const raw = await res.text().catch(() => '');
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: { message?: string; status?: string } };
+      const message = parsed?.error?.message || raw;
+      const grpcStatus = parsed?.error?.status;
+      return new FirestoreRestError(res.status, message, grpcStatus);
+    } catch {
+      return new FirestoreRestError(res.status, raw);
+    }
+  }
+  return new FirestoreRestError(res.status, `${fallbackLabel} (${res.status})`);
 }
 
 export async function fsGetDoc(
@@ -107,8 +124,7 @@ export async function fsGetDoc(
   });
   if (res.status === 404) return null;
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new FirestoreRestError(res.status, text || `Firestore GET failed (${res.status})`);
+    throw await toFirestoreError(res, 'Firestore GET failed');
   }
   const doc = (await res.json()) as FsDocument;
   return decodeDocument(doc);
@@ -126,8 +142,7 @@ export async function fsListDocs(
   });
   if (res.status === 404) return [];
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new FirestoreRestError(res.status, text || `Firestore LIST failed (${res.status})`);
+    throw await toFirestoreError(res, 'Firestore LIST failed');
   }
   const body = (await res.json()) as { documents?: FsDocument[] };
   return (body.documents ?? []).map(decodeDocument);
@@ -173,8 +188,7 @@ export async function fsCommitWrite(
   });
 
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new FirestoreRestError(res.status, text || `Firestore WRITE failed (${res.status})`);
+    throw await toFirestoreError(res, 'Firestore WRITE failed');
   }
 }
 
@@ -190,7 +204,6 @@ export async function fsDeleteDoc(
   });
   if (res.status === 404) return;
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new FirestoreRestError(res.status, text || `Firestore DELETE failed (${res.status})`);
+    throw await toFirestoreError(res, 'Firestore DELETE failed');
   }
 }

@@ -17,7 +17,7 @@ import {
   validatePreferencesPayload,
   MAX_PAGE_COUNT,
 } from './src/utils/serverValidation.ts';
-import { GoogleGenAI } from '@google/genai';
+import { normalizeLookupQuery, performFreeLookup } from './server/lookupEngine.ts';
 import {
   FirestoreRestError,
   fsCommitWrite,
@@ -39,14 +39,6 @@ import {
   writeArchiveState,
 } from './server/archiveStore.ts';
 
-const geminiApiKey = process.env.GEMINI_API_KEY?.trim() || '';
-const aiClient = geminiApiKey
-  ? new GoogleGenAI({
-      apiKey: geminiApiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    })
-  : null;
-
 const lookupRateMap = new Map<string, { count: number; resetAt: number }>();
 
 function checkLookupRateLimit(key: string): boolean {
@@ -56,19 +48,9 @@ function checkLookupRateLimit(key: string): boolean {
     lookupRateMap.set(key, { count: 1, resetAt: now + 60_000 });
     return true;
   }
-  if (entry.count >= 25) return false;
+  if (entry.count >= 40) return false;
   entry.count += 1;
   return true;
-}
-
-function isSafeHttpUrl(raw: unknown): raw is string {
-  if (typeof raw !== 'string') return false;
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
-  } catch {
-    return false;
-  }
 }
 
 const __filename = fileURLToPath(import.meta.url);
@@ -109,9 +91,31 @@ function decodeHeaderValue(raw: unknown): string {
   }
 }
 
+const PROFILE_CACHE_TTL_MS = 10 * 60 * 1000;
+const verifiedProfileUids = new Map<string, number>();
+
+function isQuotaError(err: unknown): boolean {
+  if (err instanceof FirestoreRestError) {
+    return (
+      err.status === 429 ||
+      err.grpcStatus === 'RESOURCE_EXHAUSTED' ||
+      /quota/i.test(err.message)
+    );
+  }
+  return false;
+}
+
 async function ensureUserProfileDoc(user: VerifiedUser): Promise<void> {
+  const now = Date.now();
+  const cachedUntil = verifiedProfileUids.get(user.uid);
+  if (cachedUntil && cachedUntil > now) return;
+
   const existing = await fsGetDoc(firebaseConfig, user.idToken, `users/${user.uid}`);
-  if (existing) return;
+  if (existing) {
+    if (verifiedProfileUids.size >= 500) verifiedProfileUids.clear();
+    verifiedProfileUids.set(user.uid, now + PROFILE_CACHE_TTL_MS);
+    return;
+  }
   await fsCommitWrite(firebaseConfig, user.idToken, {
     docPath: `users/${user.uid}`,
     data: {
@@ -120,6 +124,8 @@ async function ensureUserProfileDoc(user: VerifiedUser): Promise<void> {
     },
     serverTimestampFields: ['createdAt', 'updatedAt'],
   });
+  if (verifiedProfileUids.size >= 500) verifiedProfileUids.clear();
+  verifiedProfileUids.set(user.uid, now + PROFILE_CACHE_TTL_MS);
 }
 
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
@@ -156,7 +162,7 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
   }
 }
 
-function handleApiError(res: Response, err: unknown): void {
+function handleApiError(res: Response, err: unknown, context = 'request'): void {
   if (err instanceof FirestoreRestError) {
     if (err.status === 401) {
       res.status(401).json({ error: 'Session expired. Please sign in again.' });
@@ -170,8 +176,49 @@ function handleApiError(res: Response, err: unknown): void {
       res.status(404).json({ error: 'Resource not found.' });
       return;
     }
+    if (isQuotaError(err)) {
+      console.error(`[reads-server] 429 ${context}:`, err.message);
+      const isDailyQuota = /free daily|per day/i.test(err.message);
+      res.status(429).json({
+        error: isDailyQuota
+          ? 'Cloud daily storage quota reached. Resets at midnight Pacific.'
+          : 'Cloud storage limit reached right now. Please try again shortly.',
+      });
+      return;
+    }
+    if (err.status === 400) {
+      console.error(`[reads-server] 400 ${context}:`, err.message);
+      res.status(400).json({ error: 'Could not save this request to cloud storage.' });
+      return;
+    }
+    if (err.status === 409) {
+      console.error(`[reads-server] 409 ${context}:`, err.message);
+      res.status(409).json({ error: 'Cloud record conflicted. Please retry.' });
+      return;
+    }
+    if (err.status === 503) {
+      console.error(`[reads-server] 503 ${context}:`, err.message);
+      res.status(503).json({ error: 'Cloud storage is temporarily unavailable.' });
+      return;
+    }
+    console.error(`[reads-server] ${err.status} ${context}:`, err.message);
+    res.status(502).json({ error: 'Cloud storage request failed. Please try again.' });
+    return;
   }
-  console.error('[reads-server] error:', err instanceof Error ? err.message : String(err));
+
+  const fsCode = (err as NodeJS.ErrnoException)?.code;
+  if (fsCode === 'ENOSPC') {
+    console.error(`[reads-server] ENOSPC ${context}:`, err instanceof Error ? err.message : String(err));
+    res.status(507).json({ error: 'Server storage is full right now.' });
+    return;
+  }
+  if (fsCode === 'EROFS' || fsCode === 'EACCES' || fsCode === 'EPERM') {
+    console.error(`[reads-server] ${fsCode} ${context}:`, err instanceof Error ? err.message : String(err));
+    res.status(500).json({ error: 'Server storage is not writable right now.' });
+    return;
+  }
+
+  console.error(`[reads-server] error ${context}:`, err instanceof Error ? err.message : String(err));
   res.status(500).json({ error: 'Server error while processing request.' });
 }
 
@@ -215,14 +262,19 @@ async function startServer() {
   app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const user = req.user!;
-      await ensureUserProfileDoc(user);
+      try {
+        await ensureUserProfileDoc(user);
+      } catch (err) {
+        if (!isQuotaError(err)) throw err;
+        console.error('[reads-server] 429 GET /api/auth/me profile init:', err instanceof Error ? err.message : String(err));
+      }
       res.json({
         uid: user.uid,
         displayName: user.displayName,
         email: user.email,
       });
     } catch (err) {
-      handleApiError(res, err);
+      handleApiError(res, err, 'GET /api/auth/me');
     }
   });
 
@@ -230,7 +282,6 @@ async function startServer() {
   app.get('/api/books', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const user = req.user!;
-      await ensureUserProfileDoc(user);
       const [docs, archiveState] = await Promise.all([
         fsListDocs(firebaseConfig, user.idToken, `users/${user.uid}/books`, 100),
         readArchiveState(DATA_ROOT, user.uid),
@@ -241,7 +292,7 @@ async function startServer() {
         .map((d) => mapBookResponse(d.id, d.data));
       res.json({ books });
     } catch (err) {
-      handleApiError(res, err);
+      handleApiError(res, err, 'GET /api/books');
     }
   });
 
@@ -306,14 +357,18 @@ async function startServer() {
           serverTimestampFields: ['addedAt', 'lastOpenedAt', 'updatedAt'],
         });
 
-        const saved = await fsGetDoc(firebaseConfig, user.idToken, `users/${user.uid}/books/${bookId}`);
+        const now = Date.now();
         res.status(201).json({
-          book: saved ? mapBookResponse(saved.id, saved.data) : mapBookResponse(bookId, metadata),
+          book: mapBookResponse(bookId, {
+            ...metadata,
+            addedAt: now,
+            lastOpenedAt: now,
+          }),
         });
       } catch (err) {
         if (tmpPath) await fsp.unlink(tmpPath).catch(() => undefined);
         if (targetPath) await fsp.unlink(targetPath).catch(() => undefined);
-        handleApiError(res, err);
+        handleApiError(res, err, 'POST /api/books');
       }
     }
   );
@@ -764,7 +819,7 @@ async function startServer() {
     }
   });
 
-  // --- Minimal Phrase Lookup (grounded web search, concise pure reference) ---
+  // --- Minimal Phrase Lookup (zero-API-key: Dictionary, Wikipedia, DuckDuckGo) ---
   app.post('/api/lookup', express.json({ limit: '8kb' }), async (req, res) => {
     const rateKey = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'anon').split(',')[0].trim();
     if (!checkLookupRateLimit(rateKey)) {
@@ -772,74 +827,17 @@ async function startServer() {
       return;
     }
 
-    const rawQuery = typeof req.body?.query === 'string' ? req.body.query : '';
-    const query = rawQuery.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
+    const query = normalizeLookupQuery(req.body?.query);
     if (!query) {
       res.status(400).json({ error: 'Select a word or phrase to look up.' });
       return;
     }
 
-    const rawContext = typeof req.body?.context === 'string' ? req.body.context : '';
-    const context = rawContext.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 320);
-
-    if (!aiClient) {
-      res.status(503).json({ error: 'Search service is not configured.' });
-      return;
-    }
-
     try {
-      const prompt = context
-        ? `Term or phrase: "${query}"\nContext from book: "${context}"`
-        : `Term or phrase: "${query}"`;
-
-      const interaction = await aiClient.interactions.create({
-        model: 'gemini-helium',
-        system_instruction:
-          'You are a minimalist reference dictionary and encyclopedia lookup. Return a crisp, neutral, factual explanation of the term or phrase in 2 short sentences maximum (under 55 words). Never greet, never mention AI, never use markdown formatting, headings, bullet lists, or follow-up questions.',
-        input: prompt,
-        tools: [{ type: 'google_search' }],
-        store: false,
-      });
-
-      const summary = (interaction.output_text ?? '').replace(/\s+/g, ' ').trim();
-      const seen = new Set<string>();
-      const sources: Array<{ title?: string; url: string }> = [];
-      for (const step of interaction.steps ?? []) {
-        if (step.type === 'model_output') {
-          for (const block of step.content ?? []) {
-            if (block.type === 'text') {
-              for (const ann of block.annotations ?? []) {
-                if (ann.type === 'url_citation' && isSafeHttpUrl(ann.url) && !seen.has(ann.url)) {
-                  seen.add(ann.url);
-                  sources.push({
-                    url: ann.url,
-                    title: typeof ann.title === 'string' ? ann.title.slice(0, 80) : undefined,
-                  });
-                }
-              }
-            }
-          }
-        }
-      }
-
-      if (!summary) {
-        res.status(502).json({ error: 'No summary returned for this selection.' });
-        return;
-      }
-
-      res.json({
-        query,
-        summary,
-        sources: sources.slice(0, 3),
-      });
+      const result = await performFreeLookup(query);
+      res.json(result);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const status = typeof (err as { status?: unknown })?.status === 'number' ? (err as { status: number }).status : 0;
-      console.error('[reads-server] lookup error:', msg);
-      if (status === 429 || /\b429\b|quota|rate limit/i.test(msg)) {
-        res.status(429).json({ error: 'Search limit reached right now. Try again shortly.' });
-        return;
-      }
+      console.error('[reads-server] lookup error:', err instanceof Error ? err.message : String(err));
       res.status(502).json({ error: 'Search lookup failed. Please try again.' });
     }
   });
@@ -847,6 +845,27 @@ async function startServer() {
   // Handle unknown /api routes with JSON 404
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'Not found.' });
+  });
+
+  // Return clean JSON errors for Express body-parser failures (e.g., 413 payload too large, 400 malformed JSON)
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (!req.path.startsWith('/api')) {
+      next(err);
+      return;
+    }
+    const typed = err as { type?: string; status?: number; message?: string };
+    if (typed?.type === 'entity.too.large' || typed?.status === 413) {
+      res.status(413).json({ error: 'PDF exceeds the 25 MB upload limit.' });
+      return;
+    }
+    if (typed?.type === 'entity.parse.failed' || typed?.status === 400) {
+      res.status(400).json({ error: 'Invalid request payload.' });
+      return;
+    }
+    console.error(`[reads-server] middleware error ${req.method} ${req.path}:`, typed?.message || String(err));
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Server error while processing request.' });
+    }
   });
 
   // Mount Vite middleware in dev, static dist in production

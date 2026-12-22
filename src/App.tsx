@@ -3,6 +3,7 @@ import { onAuthStateChanged, type User } from 'firebase/auth';
 import type { BookRecord, ReaderSettings, UploadProgress } from './types';
 import { auth, logOut, signInWithGoogle } from './firebase';
 import {
+  ApiError,
   changeArchivePassword,
   deleteCloudBook,
   fetchArchivedBooks,
@@ -78,6 +79,7 @@ export default function App() {
   const progressTimerRef = useRef<number | null>(null);
   const prefsTimerRef = useRef<number | null>(null);
   const cloudPrefsLoadedRef = useRef(false);
+  const skipNextCloudPrefsSaveRef = useRef(false);
 
   // Merge cloud books (always accessible across devices while signed in) with local/sample books
   const refreshCloudLibrary = useCallback(async (syncPrefs: boolean) => {
@@ -98,6 +100,7 @@ export default function App() {
       if (syncPrefs) {
         cloudPrefsLoadedRef.current = true;
         if (cloudPrefs) {
+          skipNextCloudPrefsSaveRef.current = true;
           setSettings((prev) => ({ ...prev, ...cloudPrefs }));
         }
       }
@@ -160,6 +163,11 @@ export default function App() {
     }
     saveLastPolarities(polaritiesRef.current.dark, polaritiesRef.current.light);
     saveSettings(settings);
+
+    if (skipNextCloudPrefsSaveRef.current) {
+      skipNextCloudPrefsSaveRef.current = false;
+      return;
+    }
 
     if (user && cloudSyncEnabled && cloudPrefsLoadedRef.current) {
       if (prefsTimerRef.current) window.clearTimeout(prefsTimerRef.current);
@@ -271,37 +279,67 @@ export default function App() {
             total: bytes.byteLength,
             percent: 0,
           });
-          const created = await uploadCloudPdf({
-            bytes,
-            fileName: file.name,
-            title: meta.title,
-            author: meta.author,
-            pageCount: meta.pageCount,
-            onProgress: (loaded, total) => {
-              const pct = computeUploadPercent(loaded, total);
-              setUploadProgress({
+          try {
+            const created = await uploadCloudPdf({
+              bytes,
+              fileName: file.name,
+              title: meta.title,
+              author: meta.author,
+              pageCount: meta.pageCount,
+              onProgress: (loaded, total) => {
+                const pct = computeUploadPercent(loaded, total);
+                setUploadProgress({
+                  fileName: file.name,
+                  phase: loaded >= total ? 'saving' : 'uploading',
+                  loaded,
+                  total,
+                  percent: pct,
+                });
+              },
+            });
+            const withCover: BookRecord = {
+              ...created,
+              coverDataUrl: meta.coverDataUrl,
+              isCloud: true,
+            };
+            setUploadProgress({
+              fileName: file.name,
+              phase: 'opening',
+              loaded: bytes.byteLength,
+              total: bytes.byteLength,
+              percent: 100,
+            });
+            setBooks((prev) => [withCover, ...prev]);
+            setActiveBookId(withCover.id);
+          } catch (uploadErr) {
+            // If daily cloud write quota is exhausted, keep the reader unblocked by saving on-device
+            if (uploadErr instanceof ApiError && uploadErr.status === 429) {
+              const id = `pdf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+              await savePdfBytes(id, bytes);
+              const localBook: BookRecord = {
+                id,
+                title: meta.title,
+                author: meta.author,
                 fileName: file.name,
-                phase: loaded >= total ? 'saving' : 'uploading',
-                loaded,
-                total,
-                percent: pct,
-              });
-            },
-          });
-          const withCover: BookRecord = {
-            ...created,
-            coverDataUrl: meta.coverDataUrl,
-            isCloud: true,
-          };
-          setUploadProgress({
-            fileName: file.name,
-            phase: 'opening',
-            loaded: bytes.byteLength,
-            total: bytes.byteLength,
-            percent: 100,
-          });
-          setBooks((prev) => [withCover, ...prev]);
-          setActiveBookId(withCover.id);
+                fileSize: bytes.byteLength,
+                pageCount: meta.pageCount,
+                currentPage: 1,
+                reflowOffset: 0,
+                addedAt: Date.now(),
+                lastOpenedAt: Date.now(),
+                bookmarks: [],
+                coverDataUrl: meta.coverDataUrl,
+                isCloud: false,
+              };
+              setBooks((prev) => [localBook, ...prev]);
+              setActiveBookId(id);
+              setErrorMessage(
+                'Cloud daily storage quota reached (resets midnight Pacific). Saved on this device instead.'
+              );
+            } else {
+              throw uploadErr;
+            }
+          }
         } else {
           setUploadProgress({
             fileName: file.name,

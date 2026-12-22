@@ -12,6 +12,14 @@ export function getArchiveSessionToken(): string | null {
   return inMemoryArchiveToken;
 }
 
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function authedFetch(
   url: string,
   init: RequestInit = {},
@@ -27,7 +35,7 @@ async function authedFetch(
   const res = await fetch(url, { ...init, headers });
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(body?.error || `Request failed (${res.status})`);
+    throw new ApiError(res.status, body?.error || `Request failed (${res.status})`);
   }
   return res;
 }
@@ -73,11 +81,11 @@ export async function uploadCloudPdf(params: {
       xhr.setRequestHeader('X-Archive-Token', inMemoryArchiveToken);
     }
     xhr.setRequestHeader('Content-Type', 'application/pdf');
-    xhr.setRequestHeader('X-Book-Filename', encodeURIComponent(params.fileName));
-    xhr.setRequestHeader('X-Book-Title', encodeURIComponent(params.title));
+    xhr.setRequestHeader('X-Book-Filename', encodeURIComponent(params.fileName.slice(0, 200)));
+    xhr.setRequestHeader('X-Book-Title', encodeURIComponent(params.title.slice(0, 180)));
     xhr.setRequestHeader('X-Book-Page-Count', String(params.pageCount));
     if (params.author) {
-      xhr.setRequestHeader('X-Book-Author', encodeURIComponent(params.author));
+      xhr.setRequestHeader('X-Book-Author', encodeURIComponent(params.author.slice(0, 140)));
     }
 
     xhr.upload.onprogress = (evt) => {
@@ -101,7 +109,7 @@ export async function uploadCloudPdf(params: {
         params.onProgress?.(totalBytes, totalBytes);
         resolve(data.book);
       } else {
-        reject(new Error(data?.error || `Upload failed (${xhr.status})`));
+        reject(new ApiError(xhr.status, data?.error || `Upload failed (${xhr.status})`));
       }
     };
 
