@@ -2,5 +2,7 @@
   "name": "reads",
   "description": "A quiet, distraction-free PDF and book reader with paginated horizontal reading and eye-friendly dark mode.",
   "requestFramePermissions": [],
-  "majorCapabilities": []
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

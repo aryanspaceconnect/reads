@@ -33,6 +33,7 @@ export interface BookRecord {
   bookmarks: BookmarkEntry[];
   isSample?: boolean;
   sampleKey?: string;
+  isCloud?: boolean;
   /** Optional rendered cover thumbnail data URL */
   coverDataUrl?: string;
 }

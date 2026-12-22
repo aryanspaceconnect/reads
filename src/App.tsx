@@ -1,12 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import type { BookRecord, ReaderSettings } from './types';
+import { auth, logOut, signInWithGoogle } from './firebase';
+import {
+  deleteCloudBook,
+  fetchCloudBooks,
+  fetchCloudPreferences,
+  fetchServerMe,
+  markCloudBookOpened,
+  patchCloudBookBookmarks,
+  patchCloudBookProgress,
+  saveCloudPreferences,
+  uploadCloudPdf,
+} from './utils/apiClient';
 import { isDarkTheme, toggleBookmarkList, toggleThemePolarity } from './utils/readerMath';
 import { inspectPdf } from './utils/pdfEngine';
 import {
+  createSampleRecords,
   deletePdfBytes,
+  loadCloudSyncEnabled,
   loadLastPolarities,
   loadLibrary,
+  loadPdfBytes,
   loadSettings,
+  saveCloudSyncEnabled,
   saveLastPolarities,
   saveLibrary,
   savePdfBytes,
@@ -17,6 +34,12 @@ import { LibraryView } from './components/LibraryView';
 import { ReaderView } from './components/ReaderView';
 
 export default function App() {
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [cloudSyncEnabled, setCloudSyncEnabled] = useState<boolean>(() => loadCloudSyncEnabled());
+  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [syncingBookId, setSyncingBookId] = useState<string | null>(null);
+
   const [books, setBooks] = useState<BookRecord[]>(() => loadLibrary());
   const [settings, setSettings] = useState<ReaderSettings>(() => loadSettings());
   const [activeBookId, setActiveBookId] = useState<string | null>(null);
@@ -24,8 +47,67 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const polaritiesRef = useRef(loadLastPolarities());
+  const progressTimerRef = useRef<number | null>(null);
+  const prefsTimerRef = useRef<number | null>(null);
+  const cloudPrefsLoadedRef = useRef(false);
 
-  // Sync theme attribute and Tailwind .dark class on <html>
+  // Merge cloud books (always accessible across devices while signed in) with local/sample books
+  const refreshCloudLibrary = useCallback(async (syncPrefs: boolean) => {
+    try {
+      await fetchServerMe();
+      const [cloudBooks, cloudPrefs] = await Promise.all([
+        fetchCloudBooks(),
+        syncPrefs ? fetchCloudPreferences() : Promise.resolve(null),
+      ]);
+
+      if (syncPrefs) {
+        cloudPrefsLoadedRef.current = true;
+        if (cloudPrefs) {
+          setSettings((prev) => ({ ...prev, ...cloudPrefs }));
+        }
+      }
+
+      setBooks((prev) => {
+        const localBooks = prev.filter((b) => !b.isCloud);
+        const samples = localBooks.filter((b) => b.isSample);
+        const localUserBooks = localBooks.filter((b) => !b.isSample);
+        const baseSamples = samples.length > 0 ? samples : createSampleRecords();
+        return [...cloudBooks, ...localUserBooks, ...baseSamples];
+      });
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Could not reach your cloud library.'
+      );
+    }
+  }, []);
+
+  // Subscribe to Firebase Auth readiness gate
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+
+      if (!nextUser) {
+        cloudPrefsLoadedRef.current = false;
+        setBooks((prev) => {
+          const localOnly = prev.filter((b) => !b.isCloud);
+          const hasSample = localOnly.some((b) => b.isSample);
+          return hasSample ? localOnly : [...localOnly, ...createSampleRecords()];
+        });
+        setActiveBookId((curr) => {
+          if (curr && curr.startsWith('b_')) return null;
+          return curr;
+        });
+        return;
+      }
+
+      await refreshCloudLibrary(loadCloudSyncEnabled());
+    });
+
+    return unsubscribe;
+  }, [refreshCloudLibrary]);
+
+  // Persist theme/preferences locally always; sync to cloud only when signed in AND cloudSyncEnabled
   useEffect(() => {
     const root = document.documentElement;
     root.setAttribute('data-theme', settings.theme);
@@ -38,12 +120,63 @@ export default function App() {
     }
     saveLastPolarities(polaritiesRef.current.dark, polaritiesRef.current.light);
     saveSettings(settings);
-  }, [settings]);
 
-  // Persist library updates
+    if (user && cloudSyncEnabled && cloudPrefsLoadedRef.current) {
+      if (prefsTimerRef.current) window.clearTimeout(prefsTimerRef.current);
+      prefsTimerRef.current = window.setTimeout(() => {
+        void saveCloudPreferences(settings).catch(() => undefined);
+      }, 1200);
+    }
+  }, [settings, user, cloudSyncEnabled]);
+
+  // Persist local + sample books locally
   useEffect(() => {
-    saveLibrary(books);
+    const localRecords = books.filter((b) => !b.isCloud);
+    saveLibrary(localRecords);
   }, [books]);
+
+  useEffect(() => {
+    return () => {
+      if (progressTimerRef.current) window.clearTimeout(progressTimerRef.current);
+      if (prefsTimerRef.current) window.clearTimeout(prefsTimerRef.current);
+    };
+  }, []);
+
+  const handleToggleCloudSync = useCallback(
+    (enabled: boolean) => {
+      setCloudSyncEnabled(enabled);
+      saveCloudSyncEnabled(enabled);
+      if (enabled && user) {
+        void refreshCloudLibrary(false);
+        void saveCloudPreferences(settings).catch(() => undefined);
+      }
+    },
+    [user, settings, refreshCloudLibrary]
+  );
+
+  const handleSignIn = useCallback(async () => {
+    setErrorMessage(null);
+    setIsSigningIn(true);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+        setErrorMessage('Sign-in could not be completed. Please try again.');
+      }
+    } finally {
+      setIsSigningIn(false);
+    }
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    setErrorMessage(null);
+    try {
+      await logOut();
+    } catch {
+      setErrorMessage('Could not sign out cleanly.');
+    }
+  }, []);
 
   const handleUpdateSettings = useCallback((patch: Partial<ReaderSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
@@ -56,84 +189,176 @@ export default function App() {
     }));
   }, []);
 
-  const handleImportFile = useCallback(async (file: File) => {
-    setErrorMessage(null);
-    const looksLikePdf =
-      file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-    if (!looksLikePdf) {
-      setErrorMessage('Please choose a PDF file.');
-      return;
-    }
-
-    setIsImporting(true);
-    try {
-      const buffer = await file.arrayBuffer();
-      const bytes = new Uint8Array(buffer);
-      const header = new TextDecoder('latin1').decode(bytes.subarray(0, 5));
-      if (!header.startsWith('%PDF-')) {
-        throw new Error('This file does not appear to be a valid PDF.');
+  // Optional sign-in: uploads go to cloud when signed in & sync ON, otherwise stay private on this device
+  const handleImportFile = useCallback(
+    async (file: File) => {
+      setErrorMessage(null);
+      const looksLikePdf =
+        file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+      if (!looksLikePdf) {
+        setErrorMessage('Please choose a PDF file.');
+        return;
+      }
+      if (file.size > 25 * 1024 * 1024) {
+        setErrorMessage('PDF exceeds the 25 MB upload limit.');
+        return;
       }
 
-      const meta = await inspectPdf(bytes, file.name);
-      const id = `pdf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      await savePdfBytes(id, bytes);
+      setIsImporting(true);
+      try {
+        const buffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        const header = new TextDecoder('latin1').decode(bytes.subarray(0, 5));
+        if (!header.startsWith('%PDF-')) {
+          throw new Error('This file does not appear to be a valid PDF.');
+        }
 
-      const newBook: BookRecord = {
-        id,
-        title: meta.title,
-        author: meta.author,
-        fileName: file.name,
-        fileSize: bytes.byteLength,
-        pageCount: meta.pageCount,
-        currentPage: 1,
-        reflowOffset: 0,
-        addedAt: Date.now(),
-        lastOpenedAt: Date.now(),
-        bookmarks: [],
-        coverDataUrl: meta.coverDataUrl,
-      };
+        const meta = await inspectPdf(bytes, file.name);
+        const shouldUploadCloud = Boolean(user && cloudSyncEnabled);
 
-      setBooks((prev) => [newBook, ...prev]);
-      setActiveBookId(id);
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : 'Could not read that PDF file.'
-      );
-    } finally {
-      setIsImporting(false);
-    }
-  }, []);
-
-  const handleOpenBook = useCallback((book: BookRecord) => {
-    setErrorMessage(null);
-    setBooks((prev) =>
-      prev.map((item) =>
-        item.id === book.id ? { ...item, lastOpenedAt: Date.now() } : item
-      )
-    );
-    setActiveBookId(book.id);
-  }, []);
-
-  const handleRemoveBook = useCallback(
-    (id: string) => {
-      const target = books.find((b) => b.id === id);
-      if (target && !target.isSample) {
-        void deletePdfBytes(id);
-      }
-      setBooks((prev) => prev.filter((item) => item.id !== id));
-      if (activeBookId === id) {
-        setActiveBookId(null);
+        if (shouldUploadCloud) {
+          const created = await uploadCloudPdf({
+            bytes,
+            fileName: file.name,
+            title: meta.title,
+            author: meta.author,
+            pageCount: meta.pageCount,
+          });
+          const withCover: BookRecord = {
+            ...created,
+            coverDataUrl: meta.coverDataUrl,
+            isCloud: true,
+          };
+          setBooks((prev) => [withCover, ...prev]);
+          setActiveBookId(withCover.id);
+        } else {
+          const id = `pdf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          await savePdfBytes(id, bytes);
+          const localBook: BookRecord = {
+            id,
+            title: meta.title,
+            author: meta.author,
+            fileName: file.name,
+            fileSize: bytes.byteLength,
+            pageCount: meta.pageCount,
+            currentPage: 1,
+            reflowOffset: 0,
+            addedAt: Date.now(),
+            lastOpenedAt: Date.now(),
+            bookmarks: [],
+            coverDataUrl: meta.coverDataUrl,
+            isCloud: false,
+          };
+          setBooks((prev) => [localBook, ...prev]);
+          setActiveBookId(id);
+        }
+      } catch (err) {
+        setErrorMessage(
+          err instanceof Error ? err.message : 'Could not open that PDF file.'
+        );
+      } finally {
+        setIsImporting(false);
       }
     },
-    [books, activeBookId]
+    [user, cloudSyncEnabled]
+  );
+
+  // Explicit 1-click upload for moving a local book to cloud storage
+  const handleSyncBookToCloud = useCallback(
+    async (bookId: string) => {
+      if (!user || !cloudSyncEnabled) return;
+      const target = books.find((b) => b.id === bookId);
+      if (!target || target.isCloud || target.isSample) return;
+
+      setSyncingBookId(bookId);
+      setErrorMessage(null);
+      try {
+        const bytes = await loadPdfBytes(target);
+        if (!bytes) throw new Error('Could not read local PDF bytes.');
+        const created = await uploadCloudPdf({
+          bytes,
+          fileName: target.fileName,
+          title: target.title,
+          author: target.author,
+          pageCount: target.pageCount,
+        });
+        if (target.currentPage > 1 || target.reflowOffset > 0) {
+          await patchCloudBookProgress(created.id, target.currentPage, target.reflowOffset).catch(() => undefined);
+        }
+        if (target.bookmarks.length > 0) {
+          await patchCloudBookBookmarks(
+            created.id,
+            target.bookmarks.map((bm) => bm.page)
+          ).catch(() => undefined);
+        }
+        await deletePdfBytes(bookId);
+        const synced: BookRecord = {
+          ...created,
+          currentPage: target.currentPage,
+          reflowOffset: target.reflowOffset,
+          bookmarks: target.bookmarks,
+          coverDataUrl: target.coverDataUrl,
+          isCloud: true,
+        };
+        setBooks((prev) => prev.map((b) => (b.id === bookId ? synced : b)));
+        if (activeBookId === bookId) setActiveBookId(synced.id);
+      } catch (err) {
+        setErrorMessage(
+          err instanceof Error ? err.message : 'Could not upload book to cloud.'
+        );
+      } finally {
+        setSyncingBookId(null);
+      }
+    },
+    [user, cloudSyncEnabled, books, activeBookId]
+  );
+
+  const handleOpenBook = useCallback(
+    (book: BookRecord) => {
+      setErrorMessage(null);
+      setBooks((prev) =>
+        prev.map((item) =>
+          item.id === book.id ? { ...item, lastOpenedAt: Date.now() } : item
+        )
+      );
+      setActiveBookId(book.id);
+      if (book.isCloud && user && cloudSyncEnabled) {
+        void markCloudBookOpened(book.id).catch(() => undefined);
+      }
+    },
+    [user, cloudSyncEnabled]
+  );
+
+  const handleRemoveBook = useCallback(
+    async (id: string) => {
+      const target = books.find((b) => b.id === id);
+      if (!target || target.isSample) return;
+
+      try {
+        if (target.isCloud && user) {
+          await deleteCloudBook(id);
+        } else {
+          await deletePdfBytes(id);
+        }
+        setBooks((prev) => prev.filter((item) => item.id !== id));
+        if (activeBookId === id) {
+          setActiveBookId(null);
+        }
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Could not remove book.');
+      }
+    },
+    [books, activeBookId, user]
   );
 
   const handleProgressChange = useCallback(
     (bookId: string, page: number, reflowOffset: number) => {
+      let isCloud = false;
       setBooks((prev) => {
         const idx = prev.findIndex((b) => b.id === bookId);
         if (idx === -1) return prev;
         const curr = prev[idx];
+        isCloud = Boolean(curr.isCloud);
         if (
           curr.currentPage === page &&
           Math.abs(curr.reflowOffset - reflowOffset) < 0.002
@@ -144,29 +369,56 @@ export default function App() {
         next[idx] = { ...curr, currentPage: page, reflowOffset };
         return next;
       });
+
+      if (isCloud && user && cloudSyncEnabled) {
+        if (progressTimerRef.current) window.clearTimeout(progressTimerRef.current);
+        progressTimerRef.current = window.setTimeout(() => {
+          void patchCloudBookProgress(bookId, page, reflowOffset).catch(() => undefined);
+        }, 1200);
+      }
     },
-    []
+    [user, cloudSyncEnabled]
   );
 
-  const handleToggleBookmark = useCallback((bookId: string, page: number) => {
-    setBooks((prev) =>
-      prev.map((b) =>
-        b.id === bookId
-          ? { ...b, bookmarks: toggleBookmarkList(b.bookmarks, page) }
-          : b
-      )
-    );
-  }, []);
+  const handleToggleBookmark = useCallback(
+    (bookId: string, page: number) => {
+      let nextPages: number[] | null = null;
+      let isCloud = false;
+      setBooks((prev) =>
+        prev.map((b) => {
+          if (b.id !== bookId) return b;
+          isCloud = Boolean(b.isCloud);
+          const nextBookmarks = toggleBookmarkList(b.bookmarks, page);
+          nextPages = nextBookmarks.map((bm) => bm.page);
+          return { ...b, bookmarks: nextBookmarks };
+        })
+      );
+      if (isCloud && user && cloudSyncEnabled && nextPages !== null) {
+        void patchCloudBookBookmarks(bookId, nextPages).catch(() => undefined);
+      }
+    },
+    [user, cloudSyncEnabled]
+  );
 
-  const handleRemoveBookmark = useCallback((bookId: string, page: number) => {
-    setBooks((prev) =>
-      prev.map((b) =>
-        b.id === bookId
-          ? { ...b, bookmarks: b.bookmarks.filter((bm) => bm.page !== page) }
-          : b
-      )
-    );
-  }, []);
+  const handleRemoveBookmark = useCallback(
+    (bookId: string, page: number) => {
+      let nextPages: number[] | null = null;
+      let isCloud = false;
+      setBooks((prev) =>
+        prev.map((b) => {
+          if (b.id !== bookId) return b;
+          isCloud = Boolean(b.isCloud);
+          const nextBookmarks = b.bookmarks.filter((bm) => bm.page !== page);
+          nextPages = nextBookmarks.map((bm) => bm.page);
+          return { ...b, bookmarks: nextBookmarks };
+        })
+      );
+      if (isCloud && user && cloudSyncEnabled && nextPages !== null) {
+        void patchCloudBookBookmarks(bookId, nextPages).catch(() => undefined);
+      }
+    },
+    [user, cloudSyncEnabled]
+  );
 
   const activeBook = activeBookId
     ? books.find((b) => b.id === activeBookId) ?? null
@@ -190,13 +442,22 @@ export default function App() {
         <LibraryView
           books={books}
           theme={settings.theme}
+          user={user}
+          authReady={authReady}
+          cloudSyncEnabled={cloudSyncEnabled}
+          isSigningIn={isSigningIn}
           isImporting={isImporting}
+          syncingBookId={syncingBookId}
           errorMessage={errorMessage}
           onDismissError={() => setErrorMessage(null)}
+          onSignIn={() => void handleSignIn()}
+          onSignOut={() => void handleSignOut()}
+          onToggleCloudSync={handleToggleCloudSync}
+          onSyncBookToCloud={(id) => void handleSyncBookToCloud(id)}
           onToggleTheme={handleToggleTheme}
-          onImportFile={handleImportFile}
+          onImportFile={(f) => void handleImportFile(f)}
           onOpenBook={handleOpenBook}
-          onRemoveBook={handleRemoveBook}
+          onRemoveBook={(id) => void handleRemoveBook(id)}
         />
       )}
     </>

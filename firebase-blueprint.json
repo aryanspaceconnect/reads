@@ -1,0 +1,203 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Minimal non-PII user account record for a reads reader.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name shown in the reader account menu.",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "BookMetadata": {
+      "title": "BookMetadata",
+      "description": "Metadata, reading progress, and bookmarks for a user's uploaded PDF stored securely on the server.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID owning this book.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Book title extracted from PDF metadata or file name.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "author": {
+          "type": "string",
+          "description": "Optional author name extracted from PDF metadata.",
+          "maxLength": 160
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Sanitized original PDF filename.",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "fileSize": {
+          "type": "number",
+          "description": "PDF file size in bytes (1 to 26214400)."
+        },
+        "sha256": {
+          "type": "string",
+          "description": "Hex SHA-256 checksum of the stored PDF file.",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "pageCount": {
+          "type": "number",
+          "description": "Total page count of the PDF (1 to 10000)."
+        },
+        "currentPage": {
+          "type": "number",
+          "description": "Most recently viewed PDF page number (1 to pageCount)."
+        },
+        "reflowOffset": {
+          "type": "number",
+          "description": "Normalized reading fraction (0 to 1) used in reflow mode."
+        },
+        "bookmarks": {
+          "type": "array",
+          "description": "Bounded array (max 200) of saved PDF page numbers."
+        },
+        "addedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the PDF was added."
+        },
+        "lastOpenedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the PDF was last opened."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when metadata or progress last changed."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "fileName",
+        "fileSize",
+        "sha256",
+        "pageCount",
+        "currentPage",
+        "reflowOffset",
+        "bookmarks",
+        "addedAt",
+        "lastOpenedAt",
+        "updatedAt"
+      ]
+    },
+    "ReaderPreferences": {
+      "title": "ReaderPreferences",
+      "description": "Per-user typography, tone, and layout preferences synced across sessions.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID owning these preferences.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["night", "charcoal", "paper", "sepia"]
+        },
+        "viewMode": {
+          "type": "string",
+          "enum": ["page", "text"]
+        },
+        "pdfInkMode": {
+          "type": "string",
+          "enum": ["tone", "color", "original"]
+        },
+        "fitMode": {
+          "type": "string",
+          "enum": ["page", "width"]
+        },
+        "zoom": {
+          "type": "number",
+          "description": "Zoom multiplier from 0.7 to 2.2."
+        },
+        "font": {
+          "type": "string",
+          "enum": ["serif", "sans"]
+        },
+        "fontSize": {
+          "type": "number",
+          "description": "Reflow font size in pixels (14 to 30)."
+        },
+        "lineSpacing": {
+          "type": "string",
+          "enum": ["compact", "normal", "airy"]
+        },
+        "margin": {
+          "type": "string",
+          "enum": ["narrow", "medium", "wide"]
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when preferences were last saved."
+        }
+      },
+      "required": [
+        "ownerId",
+        "theme",
+        "viewMode",
+        "pdfInkMode",
+        "fitMode",
+        "zoom",
+        "font",
+        "fontSize",
+        "lineSpacing",
+        "margin",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Non-PII profile document strictly owned by userId."
+    },
+    "/users/{userId}/books/{bookId}": {
+      "schema": { "$ref": "#/entities/BookMetadata" },
+      "description": "Private cloud library metadata, progress, and bookmarks scoped strictly to userId."
+    },
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": { "$ref": "#/entities/ReaderPreferences" },
+      "description": "Private synced reader display settings (prefId must be 'reader')."
+    }
+  }
+}

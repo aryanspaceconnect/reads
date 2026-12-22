@@ -1,0 +1,214 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable hardened primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidSha256(val) {
+      return val is string && val.size() == 64 && val.matches('^[a-f0-9]{64}$');
+    }
+
+    function hasValidParentUser(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // Validation blueprint: UserProfile (no PII fields such as email stored)
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation blueprint: BookMetadata
+    function isValidBookmarks(list, maxPage) {
+      return list is list
+        && list.size() <= 200
+        && (
+          list.size() == 0 || (
+            list[0] is int && list[0] >= 1 && list[0] <= maxPage
+            && list[list.size() - 1] is int && list[list.size() - 1] >= 1 && list[list.size() - 1] <= maxPage
+          )
+        );
+    }
+
+    function isValidBookMetadata(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'fileName', 'fileSize', 'sha256',
+          'pageCount', 'currentPage', 'reflowOffset', 'bookmarks',
+          'addedAt', 'lastOpenedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'author', 'fileName', 'fileSize', 'sha256',
+          'pageCount', 'currentPage', 'reflowOffset', 'bookmarks',
+          'addedAt', 'lastOpenedAt', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && (!('author' in data) || (data.author is string && data.author.size() <= 160))
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 255
+        && data.fileSize is int && data.fileSize >= 1 && data.fileSize <= 26214400
+        && isValidSha256(data.sha256)
+        && data.pageCount is int && data.pageCount >= 1 && data.pageCount <= 10000
+        && data.currentPage is int && data.currentPage >= 1 && data.currentPage <= data.pageCount
+        && (data.reflowOffset is int || data.reflowOffset is float)
+        && data.reflowOffset >= 0 && data.reflowOffset <= 1
+        && isValidBookmarks(data.bookmarks, data.pageCount)
+        && data.addedAt is timestamp
+        && data.lastOpenedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation blueprint: ReaderPreferences
+    function isValidReaderPreferences(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'theme', 'viewMode', 'pdfInkMode', 'fitMode',
+          'zoom', 'font', 'fontSize', 'lineSpacing', 'margin', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'theme', 'viewMode', 'pdfInkMode', 'fitMode',
+          'zoom', 'font', 'fontSize', 'lineSpacing', 'margin', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.theme in ['night', 'charcoal', 'paper', 'sepia']
+        && data.viewMode in ['page', 'text']
+        && data.pdfInkMode in ['tone', 'color', 'original']
+        && data.fitMode in ['page', 'width']
+        && (data.zoom is int || data.zoom is float) && data.zoom >= 0.7 && data.zoom <= 2.2
+        && data.font in ['serif', 'sans']
+        && data.fontSize is int && data.fontSize >= 14 && data.fontSize <= 30
+        && data.lineSpacing in ['compact', 'normal', 'airy']
+        && data.margin in ['narrow', 'medium', 'wide']
+        && data.updatedAt is timestamp;
+    }
+
+    // Users collection (strict owner isolation)
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+
+      allow delete: if false;
+
+      // Books subcollection
+      match /books/{bookId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(bookId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(bookId)
+          && isValidBookMetadata(incoming(), userId)
+          && incoming().addedAt == request.time
+          && incoming().lastOpenedAt == request.time
+          && incoming().updatedAt == request.time
+          && hasValidParentUser(userId);
+
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(bookId)
+          && isValidBookMetadata(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().fileName == existing().fileName
+          && incoming().fileSize == existing().fileSize
+          && incoming().sha256 == existing().sha256
+          && incoming().pageCount == existing().pageCount
+          && incoming().addedAt == existing().addedAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Update reading progress
+            (incoming().diff(existing()).affectedKeys().hasOnly(['currentPage', 'reflowOffset', 'lastOpenedAt', 'updatedAt'])
+              && incoming().lastOpenedAt == request.time) ||
+            // Action: Toggle/edit bookmarks
+            incoming().diff(existing()).affectedKeys().hasOnly(['bookmarks', 'updatedAt']) ||
+            // Action: Mark opened
+            (incoming().diff(existing()).affectedKeys().hasOnly(['lastOpenedAt', 'updatedAt'])
+              && incoming().lastOpenedAt == request.time) ||
+            // Action: Edit title/author
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'author', 'updatedAt'])
+          );
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(bookId);
+      }
+
+      // Synced reader preferences (only document id 'reader' allowed)
+      match /preferences/{prefId} {
+        allow get: if isOwner(userId) && isValidId(userId) && prefId == 'reader';
+        allow list: if false;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && prefId == 'reader'
+          && isValidReaderPreferences(incoming(), userId)
+          && incoming().updatedAt == request.time
+          && hasValidParentUser(userId);
+
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && prefId == 'reader'
+          && isValidReaderPreferences(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'theme', 'viewMode', 'pdfInkMode', 'fitMode',
+            'zoom', 'font', 'fontSize', 'lineSpacing', 'margin', 'updatedAt'
+          ]);
+
+        allow delete: if isOwner(userId) && isValidId(userId) && prefId == 'reader';
+      }
+    }
+  }
+}

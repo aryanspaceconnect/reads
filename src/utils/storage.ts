@@ -1,4 +1,5 @@
 import type { BookRecord, ReaderSettings, ThemeTone } from '../types';
+import { fetchCloudPdfBytes } from './apiClient';
 import { SAMPLE_BOOKS, getSampleBookBytes } from './samplePdf';
 
 const BOOKS_KEY = 'reads_library_v1';
@@ -53,6 +54,9 @@ export async function savePdfBytes(id: string, bytes: Uint8Array): Promise<void>
 export async function loadPdfBytes(book: BookRecord): Promise<Uint8Array | null> {
   if (book.isSample && book.sampleKey) {
     return getSampleBookBytes(book.sampleKey);
+  }
+  if (book.isCloud) {
+    return fetchCloudPdfBytes(book.id);
   }
   const db = await openDb();
   return new Promise((resolve, reject) => {
@@ -187,6 +191,26 @@ export function loadLastPolarities(): { dark: ThemeTone; light: ThemeTone } {
 export function saveLastPolarities(dark: ThemeTone, light: ThemeTone): void {
   try {
     localStorage.setItem(LAST_POLARITY_KEY, JSON.stringify({ dark, light }));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+const CLOUD_SYNC_KEY = 'reads_cloud_sync_enabled_v1';
+
+export function loadCloudSyncEnabled(): boolean {
+  try {
+    const raw = localStorage.getItem(CLOUD_SYNC_KEY);
+    if (raw === null) return true;
+    return raw === 'true';
+  } catch {
+    return true;
+  }
+}
+
+export function saveCloudSyncEnabled(enabled: boolean): void {
+  try {
+    localStorage.setItem(CLOUD_SYNC_KEY, String(enabled));
   } catch {
     // Ignore storage errors
   }

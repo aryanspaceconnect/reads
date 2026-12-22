@@ -1,7 +1,8 @@
-import { useState, type FormEvent } from 'react';
-import { Trash2, X } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Bookmark, X } from 'lucide-react';
 import type { BookmarkEntry, OutlineItem } from '../types';
 import { clampPage } from '../utils/readerMath';
+import { Squircle } from './Squircle';
 
 interface ContentsDrawerProps {
   title: string;
@@ -14,6 +15,11 @@ interface ContentsDrawerProps {
   onClose: () => void;
 }
 
+/**
+ * Fast, unified 1-click Index popover (floating squircle on desktop, smooth
+ * bottom sheet on mobile). Combines instant page jump, saved bookmarks,
+ * chapter outline, and a compact page-number grid fallback with zero tab friction.
+ */
 export function ContentsDrawer({
   title,
   outline,
@@ -24,8 +30,18 @@ export function ContentsDrawer({
   onRemoveBookmark,
   onClose,
 }: ContentsDrawerProps) {
-  const [tab, setTab] = useState<'contents' | 'bookmarks'>(outline.length > 0 ? 'contents' : 'bookmarks');
   const [pageInput, setPageInput] = useState(String(currentPage));
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setPageInput(String(currentPage));
+  }, [currentPage]);
+
+  useEffect(() => {
+    if (window.innerWidth >= 768) {
+      inputRef.current?.select();
+    }
+  }, []);
 
   const handleGoToPage = (e: FormEvent) => {
     e.preventDefault();
@@ -35,156 +51,187 @@ export function ContentsDrawer({
     onClose();
   };
 
+  // Determine active chapter from outline
+  let activeOutlineIdx = -1;
+  for (let i = 0; i < outline.length; i++) {
+    if (outline[i].page <= currentPage) activeOutlineIdx = i;
+  }
+
+  // Build compact page jump array when no embedded PDF outline exists
+  const showPageGrid = outline.length === 0;
+  const quickPages = showPageGrid
+    ? pageCount <= 40
+      ? Array.from({ length: pageCount }, (_, i) => i + 1)
+      : Array.from({ length: 12 }, (_, i) => Math.max(1, Math.round((i / 11) * (pageCount - 1)) + 1)).filter(
+          (v, i, arr) => arr.indexOf(v) === i
+        )
+    : [];
+
   return (
     <>
       <button
         type="button"
-        aria-label="Close contents"
+        aria-label="Close index"
         onClick={onClose}
-        className="fixed inset-0 z-40 cursor-default bg-black/30 dark:bg-black/50"
+        className="morph-backdrop fixed inset-0 z-40 cursor-default bg-black/20 dark:bg-black/35 md:bg-transparent md:dark:bg-transparent"
       />
-      <aside
+      <div
         role="dialog"
-        aria-label="Contents and bookmarks"
-        className="fixed z-50 inset-y-0 left-0 w-[min(88vw,340px)] flex flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-primary)] pt-safe pb-safe"
+        aria-label="Index"
+        className="morph-sheet fixed z-50 bottom-2.5 left-2.5 right-2.5 md:bottom-auto md:right-auto md:top-14 md:left-4 md:w-[320px] origin-bottom md:origin-top-left"
       >
-        <div className="flex items-center justify-between gap-3 px-5 h-14 border-b border-[var(--border-hairline)] shrink-0">
-          <h2 className="text-sm font-medium truncate">{title}</h2>
-          <button
-            type="button"
-            aria-label="Close"
-            onClick={onClose}
-            className="min-w-[40px] min-h-[40px] -mr-2 flex items-center justify-center rounded-md text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] transition-colors focus-visible:outline-1 focus-visible:outline-[var(--accent)]"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+        <Squircle
+          radius={22}
+          smoothing={0.68}
+          strokeColor="var(--border-hairline)"
+          strokeWidth={1}
+          innerClassName="bg-[var(--bg-surface)] text-[var(--ink-primary)] max-h-[76vh] md:max-h-[calc(100vh-88px)] flex flex-col pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+        >
+          {/* Compact header + instant page jump */}
+          <div className="px-4 pt-3.5 pb-3 border-b border-[var(--border-hairline)] space-y-3 shrink-0">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs font-medium text-[var(--ink-secondary)] truncate">{title}</h2>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={onClose}
+                className="min-w-[30px] min-h-[30px] -mr-1.5 flex items-center justify-center rounded-lg text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] transition-colors focus-visible:outline-1 focus-visible:outline-[var(--accent)]"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
 
-        <div className="px-5 pt-4 pb-3 shrink-0">
-          <div className="grid grid-cols-2 p-0.5 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
-            <button
-              type="button"
-              onClick={() => setTab('contents')}
-              aria-pressed={tab === 'contents'}
-              className={`min-h-[36px] text-xs font-medium rounded-sm transition-colors whitespace-nowrap focus-visible:outline-1 focus-visible:outline-[var(--accent)] ${
-                tab === 'contents'
-                  ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)]'
-                  : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-              }`}
-            >
-              Contents
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab('bookmarks')}
-              aria-pressed={tab === 'bookmarks'}
-              className={`min-h-[36px] text-xs font-medium rounded-sm transition-colors whitespace-nowrap tabular-nums focus-visible:outline-1 focus-visible:outline-[var(--accent)] ${
-                tab === 'bookmarks'
-                  ? 'bg-[var(--bg-elevated)] text-[var(--ink-primary)]'
-                  : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-              }`}
-            >
-              Bookmarks ({bookmarks.length})
-            </button>
+            <form onSubmit={handleGoToPage} className="flex items-center gap-2">
+              <label htmlFor="index-page-input" className="text-xs text-[var(--ink-secondary)] whitespace-nowrap">
+                Page
+              </label>
+              <input
+                ref={inputRef}
+                id="index-page-input"
+                type="number"
+                min={1}
+                max={pageCount}
+                inputMode="numeric"
+                value={pageInput}
+                onChange={(e) => setPageInput(e.target.value)}
+                className="w-16 min-h-[34px] px-2.5 text-xs tabular-nums rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none focus:outline-none focus:border-[var(--accent)] transition-colors"
+              />
+              <span className="text-xs tabular-nums text-[var(--ink-muted)]">/ {pageCount}</span>
+              <button
+                type="submit"
+                className="ml-auto min-h-[34px] px-3 text-xs font-medium rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--ink-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors focus-visible:outline-1 focus-visible:outline-[var(--accent)]"
+              >
+                Go
+              </button>
+            </form>
           </div>
-        </div>
 
-        <div className="flex-1 overflow-y-auto px-3 pb-4">
-          {tab === 'contents' ? (
-            outline.length === 0 ? (
-              <p className="px-2 py-8 text-sm text-[var(--ink-secondary)]">
-                No table of contents in this file.
-              </p>
-            ) : (
-              <ul className="divide-y divide-[var(--border-hairline)]">
-                {outline.map((item, idx) => {
-                  const isCurrent = item.page === currentPage;
-                  return (
-                    <li key={`${item.title}-${item.page}-${idx}`}>
+          <div className="flex-1 overflow-y-auto px-2 pt-2 pb-1 space-y-3">
+            {/* Unified Bookmarks strip (always 1 click away when saved) */}
+            {bookmarks.length > 0 && (
+              <div className="px-1">
+                <div className="px-2 pb-1.5 text-[11px] font-medium text-[var(--ink-muted)]">
+                  Saved
+                </div>
+                <div className="flex flex-wrap gap-1.5 px-1">
+                  {bookmarks.map((bm) => (
+                    <div
+                      key={bm.page}
+                      className="flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] overflow-hidden"
+                    >
                       <button
                         type="button"
                         onClick={() => {
-                          onJumpToPage(item.page);
+                          onJumpToPage(bm.page);
                           onClose();
                         }}
-                        style={{ paddingLeft: `${12 + Math.min(item.level, 3) * 14}px` }}
-                        className={`w-full min-h-[44px] pr-3 py-2.5 flex items-center justify-between gap-3 text-left text-sm transition-colors rounded-sm focus-visible:outline-1 focus-visible:outline-[var(--accent)] ${
-                          isCurrent
-                            ? 'text-[var(--accent)] font-medium'
-                            : 'text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)]'
+                        className={`min-h-[32px] pl-2.5 pr-1.5 flex items-center gap-1.5 text-xs tabular-nums transition-colors hover:bg-[var(--bg-elevated)] ${
+                          bm.page === currentPage ? 'text-[var(--accent)] font-medium' : 'text-[var(--ink-primary)]'
                         }`}
                       >
-                        <span className="truncate">{item.title}</span>
-                        <span className="text-xs tabular-nums text-[var(--ink-secondary)] shrink-0">
-                          {item.page}
-                        </span>
+                        <Bookmark className="w-3 h-3 text-[var(--accent)]" fill="currentColor" />
+                        <span>{bm.page}</span>
                       </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            )
-          ) : bookmarks.length === 0 ? (
-            <p className="px-2 py-8 text-sm text-[var(--ink-secondary)]">
-              No bookmarks yet.
-            </p>
-          ) : (
-            <ul className="divide-y divide-[var(--border-hairline)]">
-              {bookmarks.map((bm) => (
-                <li key={bm.page} className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onJumpToPage(bm.page);
-                      onClose();
-                    }}
-                    className="flex-1 min-h-[46px] px-3 py-2 flex items-center justify-between text-left text-sm hover:bg-[var(--bg-elevated)] rounded-sm transition-colors focus-visible:outline-1 focus-visible:outline-[var(--accent)]"
-                  >
-                    <span>Page {bm.page}</span>
-                    <span className="text-xs tabular-nums text-[var(--ink-secondary)]">
-                      {Math.round(((bm.page - 1) / Math.max(1, pageCount - 1)) * 100)}%
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Remove bookmark on page ${bm.page}`}
-                    onClick={() => onRemoveBookmark(bm.page)}
-                    className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-sm text-[var(--ink-secondary)] hover:text-[var(--danger)] hover:bg-[var(--bg-elevated)] transition-colors focus-visible:outline-1 focus-visible:outline-[var(--accent)]"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
+                      <button
+                        type="button"
+                        aria-label={`Remove bookmark on page ${bm.page}`}
+                        onClick={() => onRemoveBookmark(bm.page)}
+                        className="min-h-[32px] px-1.5 text-[var(--ink-muted)] hover:text-[var(--danger)] hover:bg-[var(--bg-elevated)] transition-colors"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
-        <form
-          onSubmit={handleGoToPage}
-          className="px-5 py-3.5 border-t border-[var(--border-hairline)] flex items-center gap-2 shrink-0"
-        >
-          <label htmlFor="goto-page-input" className="text-xs text-[var(--ink-secondary)] whitespace-nowrap">
-            Go to page
-          </label>
-          <input
-            id="goto-page-input"
-            type="number"
-            min={1}
-            max={pageCount}
-            inputMode="numeric"
-            value={pageInput}
-            onChange={(e) => setPageInput(e.target.value)}
-            className="w-20 min-h-[38px] px-2.5 text-sm tabular-nums rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] text-[var(--ink-primary)] focus-visible:outline-1 focus-visible:outline-[var(--accent)]"
-          />
-          <span className="text-xs tabular-nums text-[var(--ink-secondary)]">/ {pageCount}</span>
-          <button
-            type="submit"
-            className="ml-auto min-h-[38px] px-3 text-xs font-medium rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] transition-colors focus-visible:outline-1 focus-visible:outline-[var(--accent)]"
-          >
-            Go
-          </button>
-        </form>
-      </aside>
+            {/* Chapters or instant page grid */}
+            {outline.length > 0 ? (
+              <div>
+                <div className="px-3 pb-1 text-[11px] font-medium text-[var(--ink-muted)]">
+                  Chapters
+                </div>
+                <ul className="space-y-0.5">
+                  {outline.map((item, idx) => {
+                    const isCurrent = idx === activeOutlineIdx;
+                    return (
+                      <li key={`${item.title}-${item.page}-${idx}`}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onJumpToPage(item.page);
+                            onClose();
+                          }}
+                          style={{ paddingLeft: `${12 + Math.min(item.level, 3) * 12}px` }}
+                          className={`w-full min-h-[38px] pr-3 py-1.5 flex items-center justify-between gap-3 text-left text-[13px] rounded-lg transition-colors focus-visible:outline-1 focus-visible:outline-[var(--accent)] ${
+                            isCurrent
+                              ? 'bg-[var(--bg-elevated)] text-[var(--accent)] font-medium'
+                              : 'text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)]'
+                          }`}
+                        >
+                          <span className="truncate">{item.title}</span>
+                          <span className="text-[11px] tabular-nums text-[var(--ink-muted)] shrink-0">
+                            {item.page}
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ) : (
+              <div className="px-2 pb-1">
+                <div className="px-1 pb-2 text-[11px] font-medium text-[var(--ink-muted)]">
+                  {pageCount <= 40 ? 'Pages' : 'Jump along book'}
+                </div>
+                <div className="grid grid-cols-5 gap-1.5">
+                  {quickPages.map((p) => {
+                    const active = p === currentPage;
+                    return (
+                      <button
+                        key={p}
+                        type="button"
+                        onClick={() => {
+                          onJumpToPage(p);
+                          onClose();
+                        }}
+                        className={`min-h-[36px] text-xs tabular-nums rounded-lg border transition-colors focus-visible:outline-1 focus-visible:outline-[var(--accent)] ${
+                          active
+                            ? 'border-[var(--accent)] bg-[var(--bg-elevated)] text-[var(--accent)] font-medium'
+                            : 'border-[var(--border-hairline)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)]'
+                        }`}
+                      >
+                        {p}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        </Squircle>
+      </div>
     </>
   );
 }
