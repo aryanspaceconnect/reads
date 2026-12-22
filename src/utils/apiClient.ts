@@ -55,28 +55,66 @@ export async function uploadCloudPdf(params: {
   title: string;
   author?: string;
   pageCount: number;
+  onProgress?: (loaded: number, total: number) => void;
 }): Promise<BookRecord> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/pdf',
-    'X-Book-Filename': encodeURIComponent(params.fileName),
-    'X-Book-Title': encodeURIComponent(params.title),
-    'X-Book-Page-Count': String(params.pageCount),
-  };
-  if (params.author) {
-    headers['X-Book-Author'] = encodeURIComponent(params.author);
-  }
+  const token = await getVerifiedIdToken();
   const bodyBuffer = params.bytes.buffer.slice(
     params.bytes.byteOffset,
     params.bytes.byteOffset + params.bytes.byteLength
   ) as ArrayBuffer;
+  const totalBytes = bodyBuffer.byteLength;
 
-  const res = await authedFetch('/api/books', {
-    method: 'POST',
-    headers,
-    body: bodyBuffer,
+  return new Promise<BookRecord>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/books', true);
+    xhr.responseType = 'json';
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    if (inMemoryArchiveToken) {
+      xhr.setRequestHeader('X-Archive-Token', inMemoryArchiveToken);
+    }
+    xhr.setRequestHeader('Content-Type', 'application/pdf');
+    xhr.setRequestHeader('X-Book-Filename', encodeURIComponent(params.fileName));
+    xhr.setRequestHeader('X-Book-Title', encodeURIComponent(params.title));
+    xhr.setRequestHeader('X-Book-Page-Count', String(params.pageCount));
+    if (params.author) {
+      xhr.setRequestHeader('X-Book-Author', encodeURIComponent(params.author));
+    }
+
+    xhr.upload.onprogress = (evt) => {
+      if (!params.onProgress) return;
+      const total = evt.lengthComputable && evt.total > 0 ? evt.total : totalBytes;
+      params.onProgress(Math.min(evt.loaded, total), total);
+    };
+
+    xhr.onload = () => {
+      let data: { book?: BookRecord; error?: string } | null = null;
+      if (xhr.response && typeof xhr.response === 'object') {
+        data = xhr.response as { book?: BookRecord; error?: string };
+      } else if (typeof xhr.responseText === 'string' && xhr.responseText) {
+        try {
+          data = JSON.parse(xhr.responseText) as { book?: BookRecord; error?: string };
+        } catch {
+          data = null;
+        }
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && data?.book) {
+        params.onProgress?.(totalBytes, totalBytes);
+        resolve(data.book);
+      } else {
+        reject(new Error(data?.error || `Upload failed (${xhr.status})`));
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(new Error('Network error while uploading PDF.'));
+    };
+
+    xhr.onabort = () => {
+      reject(new Error('Upload was cancelled.'));
+    };
+
+    xhr.send(bodyBuffer);
   });
-  const data = (await res.json()) as { book: BookRecord };
-  return data.book;
 }
 
 export async function fetchCloudPdfBytes(bookId: string): Promise<Uint8Array> {

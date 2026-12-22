@@ -5,6 +5,7 @@ import {
   clampPage,
   computePopoverPosition,
   computeProgressPercent,
+  computeUploadPercent,
   deriveBookTitle,
   extractPageReflowBlocks,
   formatFileSize,
@@ -149,5 +150,13 @@ test('computePopoverPosition never overlaps anchor rect and clamps within viewpo
   assert.equal(below.side, 'below');
   assert.ok(below.top >= 108, 'popover top must stay below selection bottom');
   assert.ok(below.left >= 12 && below.left + 320 <= 378, 'mobile popover stays inside viewport');
+});
+
+test('computeUploadPercent handles zero, normal, and boundary byte counts safely', () => {
+  assert.equal(computeUploadPercent(0, 0), 0);
+  assert.equal(computeUploadPercent(-5, 100), 0);
+  assert.equal(computeUploadPercent(420, 1000), 42);
+  assert.equal(computeUploadPercent(1000, 1000), 100);
+  assert.equal(computeUploadPercent(1500, 1000), 100);
 });
 

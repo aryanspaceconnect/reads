@@ -162,6 +162,12 @@ export function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+export function computeUploadPercent(loaded: number, total: number): number {
+  if (!Number.isFinite(total) || total <= 0) return 0;
+  if (!Number.isFinite(loaded) || loaded <= 0) return 0;
+  return Math.min(100, Math.max(0, Math.round((loaded / total) * 100)));
+}
+
 export function deriveBookTitle(fileName: string, pdfTitle?: string | null): string {
   const trimmedMeta = pdfTitle?.trim();
   if (trimmedMeta && trimmedMeta.length >= 2 && !/^(untitled|document|microsoft word)/i.test(trimmedMeta)) {

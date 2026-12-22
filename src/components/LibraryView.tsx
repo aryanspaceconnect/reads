@@ -22,7 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
-import type { BookRecord, ThemeTone } from '../types';
+import type { BookRecord, ThemeTone, UploadProgress } from '../types';
 import {
   computeProgressPercent,
   formatFileSize,
@@ -41,6 +41,7 @@ interface LibraryViewProps {
   archiveCount: number;
   isSigningIn: boolean;
   isImporting: boolean;
+  uploadProgress: UploadProgress | null;
   syncingBookId: string | null;
   errorMessage: string | null;
   onDismissError: () => void;
@@ -66,6 +67,7 @@ export function LibraryView({
   archiveCount,
   isSigningIn,
   isImporting,
+  uploadProgress,
   syncingBookId,
   errorMessage,
   onDismissError,
@@ -430,7 +432,13 @@ export function LibraryView({
               style={{ borderRadius: '11px' }}
             >
               <Plus className="w-3.5 h-3.5" />
-              <span>{isImporting ? 'Adding' : 'Add PDF'}</span>
+              <span>
+                {isImporting
+                  ? uploadProgress?.phase === 'uploading'
+                    ? `${uploadProgress.percent}%`
+                    : 'Adding'
+                  : 'Add PDF'}
+              </span>
             </button>
           </div>
         </div>
@@ -454,6 +462,63 @@ export function LibraryView({
               >
                 Dismiss
               </button>
+            </Squircle>
+          </div>
+        )}
+
+        {/* Calm byte-level upload / import progress card */}
+        {uploadProgress && (
+          <div role="status" aria-live="polite" className="mb-8 morph-popover">
+            <Squircle
+              radius={16}
+              smoothing={0.68}
+              strokeColor="var(--border-hairline)"
+              strokeWidth={1}
+              innerClassName="px-4 py-3.5 bg-[var(--bg-surface)] space-y-2.5"
+            >
+              <div className="flex items-center justify-between gap-4 text-xs">
+                <div className="min-w-0 flex items-center gap-2">
+                  <Upload className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                  <span className="truncate font-medium text-[var(--ink-primary)]">
+                    {uploadProgress.fileName}
+                  </span>
+                </div>
+                <span className="tabular-nums text-[var(--ink-secondary)] whitespace-nowrap shrink-0">
+                  {uploadProgress.phase === 'reading' && 'Reading…'}
+                  {uploadProgress.phase === 'uploading' &&
+                    `Uploading · ${uploadProgress.percent}%`}
+                  {uploadProgress.phase === 'saving' && 'Saving…'}
+                  {uploadProgress.phase === 'opening' && 'Opening…'}
+                </span>
+              </div>
+
+              <div
+                role="progressbar"
+                aria-label="PDF upload progress"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={
+                  uploadProgress.phase === 'reading' ? 0 : uploadProgress.percent
+                }
+                className="w-full h-[3px] rounded-full bg-[var(--border-hairline)] overflow-hidden"
+              >
+                <div
+                  className="h-full bg-[var(--accent)] rounded-full transition-[width] duration-150 ease-out"
+                  style={{
+                    width: `${
+                      uploadProgress.phase === 'reading'
+                        ? 8
+                        : Math.max(4, uploadProgress.percent)
+                    }%`,
+                  }}
+                />
+              </div>
+
+              {uploadProgress.total > 0 && uploadProgress.phase === 'uploading' && (
+                <div className="text-[11px] tabular-nums text-[var(--ink-muted)]">
+                  {formatFileSize(uploadProgress.loaded)} of {formatFileSize(uploadProgress.total)}
+                </div>
+              )}
             </Squircle>
           </div>
         )}

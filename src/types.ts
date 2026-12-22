@@ -39,6 +39,16 @@ export interface LookupResult {
   sources: LookupSource[];
 }
 
+export type UploadPhase = 'reading' | 'uploading' | 'saving' | 'opening';
+
+export interface UploadProgress {
+  fileName: string;
+  phase: UploadPhase;
+  loaded: number;
+  total: number;
+  percent: number;
+}
+
 export interface BookRecord {
   id: string;
   title: string;

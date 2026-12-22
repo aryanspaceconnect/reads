@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import type { BookRecord, ReaderSettings } from './types';
+import type { BookRecord, ReaderSettings, UploadProgress } from './types';
 import { auth, logOut, signInWithGoogle } from './firebase';
 import {
   changeArchivePassword,
@@ -23,7 +23,12 @@ import {
   unlockArchive,
   uploadCloudPdf,
 } from './utils/apiClient';
-import { isDarkTheme, toggleBookmarkList, toggleThemePolarity } from './utils/readerMath';
+import {
+  computeUploadPercent,
+  isDarkTheme,
+  toggleBookmarkList,
+  toggleThemePolarity,
+} from './utils/readerMath';
 import { inspectPdf } from './utils/pdfEngine';
 import {
   createSampleRecords,
@@ -56,6 +61,7 @@ export default function App() {
   const [settings, setSettings] = useState<ReaderSettings>(() => loadSettings());
   const [activeBookId, setActiveBookId] = useState<string | null>(null);
   const [isImporting, setIsImporting] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   // Server-enforced password-protected Archive state (unlock token stays in memory only)
@@ -239,6 +245,13 @@ export default function App() {
       }
 
       setIsImporting(true);
+      setUploadProgress({
+        fileName: file.name,
+        phase: 'reading',
+        loaded: 0,
+        total: file.size,
+        percent: 0,
+      });
       try {
         const buffer = await file.arrayBuffer();
         const bytes = new Uint8Array(buffer);
@@ -251,21 +264,52 @@ export default function App() {
         const shouldUploadCloud = Boolean(user && cloudSyncEnabled);
 
         if (shouldUploadCloud) {
+          setUploadProgress({
+            fileName: file.name,
+            phase: 'uploading',
+            loaded: 0,
+            total: bytes.byteLength,
+            percent: 0,
+          });
           const created = await uploadCloudPdf({
             bytes,
             fileName: file.name,
             title: meta.title,
             author: meta.author,
             pageCount: meta.pageCount,
+            onProgress: (loaded, total) => {
+              const pct = computeUploadPercent(loaded, total);
+              setUploadProgress({
+                fileName: file.name,
+                phase: loaded >= total ? 'saving' : 'uploading',
+                loaded,
+                total,
+                percent: pct,
+              });
+            },
           });
           const withCover: BookRecord = {
             ...created,
             coverDataUrl: meta.coverDataUrl,
             isCloud: true,
           };
+          setUploadProgress({
+            fileName: file.name,
+            phase: 'opening',
+            loaded: bytes.byteLength,
+            total: bytes.byteLength,
+            percent: 100,
+          });
           setBooks((prev) => [withCover, ...prev]);
           setActiveBookId(withCover.id);
         } else {
+          setUploadProgress({
+            fileName: file.name,
+            phase: 'saving',
+            loaded: bytes.byteLength,
+            total: bytes.byteLength,
+            percent: 100,
+          });
           const id = `pdf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
           await savePdfBytes(id, bytes);
           const localBook: BookRecord = {
@@ -292,6 +336,7 @@ export default function App() {
         );
       } finally {
         setIsImporting(false);
+        setUploadProgress(null);
       }
     },
     [user, cloudSyncEnabled]
@@ -309,12 +354,28 @@ export default function App() {
       try {
         const bytes = await loadPdfBytes(target);
         if (!bytes) throw new Error('Could not read local PDF bytes.');
+        setUploadProgress({
+          fileName: target.fileName,
+          phase: 'uploading',
+          loaded: 0,
+          total: bytes.byteLength,
+          percent: 0,
+        });
         const created = await uploadCloudPdf({
           bytes,
           fileName: target.fileName,
           title: target.title,
           author: target.author,
           pageCount: target.pageCount,
+          onProgress: (loaded, total) => {
+            setUploadProgress({
+              fileName: target.fileName,
+              phase: loaded >= total ? 'saving' : 'uploading',
+              loaded,
+              total,
+              percent: computeUploadPercent(loaded, total),
+            });
+          },
         });
         if (target.currentPage > 1 || target.reflowOffset > 0) {
           await patchCloudBookProgress(created.id, target.currentPage, target.reflowOffset).catch(() => undefined);
@@ -342,6 +403,7 @@ export default function App() {
         );
       } finally {
         setSyncingBookId(null);
+        setUploadProgress(null);
       }
     },
     [user, cloudSyncEnabled, books, activeBookId]
@@ -638,7 +700,7 @@ export default function App() {
   const handleRenameBook = useCallback(
     async (bookId: string, title: string) => {
       const target = books.find((b) => b.id === bookId);
-      if (!target || target.isSample) return;
+      if (!target) return;
       setBooks((prev) => prev.map((b) => (b.id === bookId ? { ...b, title } : b)));
       if (target.isCloud && user) {
         await renameCloudBook(bookId, title).catch(() => undefined);
@@ -677,6 +739,7 @@ export default function App() {
           archiveCount={archiveCount}
           isSigningIn={isSigningIn}
           isImporting={isImporting}
+          uploadProgress={uploadProgress}
           syncingBookId={syncingBookId}
           errorMessage={errorMessage}
           onDismissError={() => setErrorMessage(null)}
