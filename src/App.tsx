@@ -312,32 +312,44 @@ export default function App() {
             setBooks((prev) => [withCover, ...prev]);
             setActiveBookId(withCover.id);
           } catch (uploadErr) {
-            // If daily cloud write quota is exhausted, keep the reader unblocked by saving on-device
+            // Fall back to local IndexedDB on any cloud upload failure so the reader is never blocked
+            setUploadProgress({
+              fileName: file.name,
+              phase: 'saving',
+              loaded: bytes.byteLength,
+              total: bytes.byteLength,
+              percent: 100,
+            });
+            const id = `pdf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+            await savePdfBytes(id, bytes);
+            const localBook: BookRecord = {
+              id,
+              title: meta.title,
+              author: meta.author,
+              fileName: file.name,
+              fileSize: bytes.byteLength,
+              pageCount: meta.pageCount,
+              currentPage: 1,
+              reflowOffset: 0,
+              addedAt: Date.now(),
+              lastOpenedAt: Date.now(),
+              bookmarks: [],
+              coverDataUrl: meta.coverDataUrl,
+              isCloud: false,
+            };
+            setBooks((prev) => [localBook, ...prev]);
+            setActiveBookId(id);
+
             if (uploadErr instanceof ApiError && uploadErr.status === 429) {
-              const id = `pdf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-              await savePdfBytes(id, bytes);
-              const localBook: BookRecord = {
-                id,
-                title: meta.title,
-                author: meta.author,
-                fileName: file.name,
-                fileSize: bytes.byteLength,
-                pageCount: meta.pageCount,
-                currentPage: 1,
-                reflowOffset: 0,
-                addedAt: Date.now(),
-                lastOpenedAt: Date.now(),
-                bookmarks: [],
-                coverDataUrl: meta.coverDataUrl,
-                isCloud: false,
-              };
-              setBooks((prev) => [localBook, ...prev]);
-              setActiveBookId(id);
               setErrorMessage(
                 'Cloud daily storage quota reached (resets midnight Pacific). Saved on this device instead.'
               );
             } else {
-              throw uploadErr;
+              const reason =
+                uploadErr instanceof Error && uploadErr.message.trim()
+                  ? uploadErr.message.trim().replace(/\.+$/, '')
+                  : 'unavailable';
+              setErrorMessage(`Cloud upload failed (${reason}). Saved on this device instead.`);
             }
           }
         } else {

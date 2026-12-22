@@ -146,7 +146,7 @@ service cloud.firestore {
       // Books subcollection
       match /books/{bookId} {
         allow get: if isOwner(userId) && isValidId(userId) && isValidId(bookId);
-        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && isValidId(userId);
 
         allow create: if isOwner(userId)
           && isValidId(userId)

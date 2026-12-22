@@ -169,6 +169,7 @@ function handleApiError(res: Response, err: unknown, context = 'request'): void 
       return;
     }
     if (err.status === 403) {
+      console.error(`[reads-server] 403 ${context}:`, err.message);
       res.status(403).json({ error: 'Access denied.' });
       return;
     }
