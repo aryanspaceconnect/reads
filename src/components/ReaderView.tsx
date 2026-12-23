@@ -128,7 +128,6 @@ export function ReaderView({
   const [pageCount, setPageCount] = useState(book.pageCount);
   const [chromeVisible, setChromeVisible] = useState(true);
   const [panel, setPanel] = useState<'none' | 'display' | 'contents'>('none');
-  const [isRenderingPage, setIsRenderingPage] = useState(false);
   const [scrubbingPage, setScrubbingPage] = useState<number | null>(null);
 
   // Per-book highlights
@@ -156,24 +155,22 @@ export function ReaderView({
     book.reflowOffset > 0 ? book.reflowOffset : null
   );
 
-  // Double-buffered canvas & selectable textLayer refs
+  // Dual-slot GPU-composited page buffers (no React remounts, zero state-lag flicker)
   const stageRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const ghostCanvasRef = useRef<HTMLCanvasElement>(null);
-  const textLayerRef = useRef<HTMLDivElement>(null);
+  const slotRefs = useRef<[HTMLDivElement | null, HTMLDivElement | null]>([null, null]);
+  const canvasRefs = useRef<[HTMLCanvasElement | null, HTMLCanvasElement | null]>([null, null]);
+  const textLayerRefs = useRef<[HTMLDivElement | null, HTMLDivElement | null]>([null, null]);
+  const activeSlotRef = useRef<0 | 1>(0);
+  const activeAnimsRef = useRef<Animation[]>([]);
   const activeTextLayerRef = useRef<TextLayer | null>(null);
   const renderTaskRef = useRef<RenderTask | null>(null);
   const thumbCacheRef = useRef<Map<number, string>>(new Map());
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const liveDragXRef = useRef(0);
+  const pendingSwipeStartXRef = useRef(0);
+  const pendingTurnDirRef = useRef<'none' | 'next' | 'prev'>('none');
   const [dragOffsetX, setDragOffsetX] = useState(0);
 
-  // Double-buffered offscreen cache + calm cross-dissolve transition state
-  const [turnSeq, setTurnSeq] = useState(0);
-  const [turnDir, setTurnDir] = useState<'none' | 'next' | 'prev'>('none');
-  const [ghostActive, setGhostActive] = useState<'none' | 'next' | 'prev'>('none');
-  const [reflowTurnSeq, setReflowTurnSeq] = useState(0);
-  const ghostTimerRef = useRef<number | null>(null);
-  const pendingTurnDirRef = useRef<'none' | 'next' | 'prev'>('none');
   const pageCacheRef = useRef<
     Map<
       string,
@@ -239,36 +236,123 @@ export function ReaderView({
     [book.id]
   );
 
-  // Start a calm overlapping cross-dissolve once incoming pixels are painted
-  const startCrossDissolveFromCurrent = useCallback((direction: 'next' | 'prev') => {
-    const src = canvasRef.current;
-    const ghost = ghostCanvasRef.current;
-    if (src && ghost && src.width > 0 && src.height > 0) {
-      ghost.width = src.width;
-      ghost.height = src.height;
-      ghost.style.width = src.style.width;
-      ghost.style.height = src.style.height;
-      const gCtx = ghost.getContext('2d');
-      if (gCtx) {
-        gCtx.clearRect(0, 0, ghost.width, ghost.height);
-        gCtx.drawImage(src, 0, 0);
+  const swipePreviewRef = useRef<{ targetPage: number; slotIdx: 0 | 1 } | null>(null);
+
+  // Cancel any in-flight compositor animations cleanly
+  const cancelActiveAnims = useCallback(() => {
+    for (const anim of activeAnimsRef.current) {
+      try {
+        anim.cancel();
+      } catch {
+        // Ignore already-finished animation errors
       }
-      if (ghostTimerRef.current) window.clearTimeout(ghostTimerRef.current);
-      setGhostActive(direction);
-      ghostTimerRef.current = window.setTimeout(() => {
-        setGhostActive('none');
-      }, 400);
     }
-    setTurnDir(direction);
-    setTurnSeq((n) => n + 1);
+    activeAnimsRef.current = [];
   }, []);
+
+  // Reset slot positions cleanly (opaque sheets, pure transform, zero opacity fade)
+  const resetSlots = useCallback(
+    (activeIdx: 0 | 1) => {
+      cancelActiveAnims();
+      swipePreviewRef.current = null;
+      const hiddenIdx: 0 | 1 = activeIdx === 0 ? 1 : 0;
+      const activeSlot = slotRefs.current[activeIdx];
+      const hiddenSlot = slotRefs.current[hiddenIdx];
+      if (activeSlot) {
+        activeSlot.style.zIndex = '2';
+        activeSlot.style.visibility = 'visible';
+        activeSlot.style.transform = 'translate3d(0px, 0, 0)';
+        activeSlot.style.pointerEvents = 'auto';
+      }
+      if (hiddenSlot) {
+        hiddenSlot.style.zIndex = '1';
+        hiddenSlot.style.visibility = 'hidden';
+        hiddenSlot.style.transform = 'translate3d(100%, 0, 0)';
+        hiddenSlot.style.pointerEvents = 'none';
+      }
+    },
+    [cancelActiveAnims]
+  );
+
+  // Continuous solid-sheet slide: both pages stay 100% opaque and move in exact lockstep
+  // (zero double-text overlap, zero blink/dimming, zero snap-back)
+  const runDualSlotSwap = useCallback(
+    (outIdx: 0 | 1, inIdx: 0 | 1, direction: 'next' | 'prev', swipeStartX: number) => {
+      const outSlot = slotRefs.current[outIdx];
+      const inSlot = slotRefs.current[inIdx];
+      const outText = textLayerRefs.current[outIdx];
+      if (outText) outText.innerHTML = '';
+
+      cancelActiveAnims();
+      swipePreviewRef.current = null;
+
+      const reducedMotion =
+        typeof window !== 'undefined' &&
+        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+      const width = stageRef.current?.clientWidth || window.innerWidth || 800;
+      if (!outSlot || !inSlot || reducedMotion || typeof inSlot.animate !== 'function') {
+        resetSlots(inIdx);
+        return;
+      }
+
+      const dirSign = direction === 'next' ? 1 : -1;
+      const outFromX = swipeStartX;
+      const outToX = -dirSign * width;
+      const inFromX = dirSign * width + swipeStartX;
+      const ease = 'cubic-bezier(0.22, 1, 0.36, 1)';
+      const remainingRatio = Math.min(1, Math.max(0.32, Math.abs(inFromX) / Math.max(1, width)));
+      const duration = Math.abs(swipeStartX) > 4 ? Math.round(remainingRatio * 240) : 250;
+
+      outSlot.style.zIndex = '1';
+      outSlot.style.visibility = 'visible';
+      outSlot.style.pointerEvents = 'none';
+      outSlot.style.transform = `translate3d(${outFromX}px, 0, 0)`;
+
+      inSlot.style.zIndex = '2';
+      inSlot.style.visibility = 'visible';
+      inSlot.style.pointerEvents = 'auto';
+      inSlot.style.transform = `translate3d(${inFromX}px, 0, 0)`;
+
+      const outAnim = outSlot.animate(
+        [
+          { transform: `translate3d(${outFromX}px, 0, 0)` },
+          { transform: `translate3d(${outToX}px, 0, 0)` },
+        ],
+        { duration, easing: ease, fill: 'forwards' }
+      );
+
+      const inAnim = inSlot.animate(
+        [
+          { transform: `translate3d(${inFromX}px, 0, 0)` },
+          { transform: 'translate3d(0px, 0, 0)' },
+        ],
+        { duration, easing: ease, fill: 'forwards' }
+      );
+
+      activeAnimsRef.current = [outAnim, inAnim];
+
+      inAnim.onfinish = () => {
+        if (activeSlotRef.current === inIdx) {
+          inSlot.style.transform = 'translate3d(0px, 0, 0)';
+        }
+      };
+      outAnim.onfinish = () => {
+        if (activeSlotRef.current !== outIdx) {
+          outSlot.style.visibility = 'hidden';
+          outSlot.style.transform = 'translate3d(100%, 0, 0)';
+        }
+      };
+    },
+    [cancelActiveAnims, resetSlots]
+  );
 
   useEffect(() => {
     return () => {
-      if (ghostTimerRef.current) window.clearTimeout(ghostTimerRef.current);
+      cancelActiveAnims();
       if (prefetchTimerRef.current) window.clearTimeout(prefetchTimerRef.current);
     };
-  }, []);
+  }, [cancelActiveAnims]);
 
   // Active chapter helper for 1-click Index button and scrubber preview
   const getChapterForPage = useCallback(
@@ -296,8 +380,11 @@ export function ReaderView({
     setLoadError(null);
     setReflowBlocks(null);
     setOutline([]);
-    setTurnDir('none');
-    setGhostActive('none');
+    activeSlotRef.current = 0;
+    pendingTurnDirRef.current = 'none';
+    pendingSwipeStartXRef.current = 0;
+    liveDragXRef.current = 0;
+    resetSlots(0);
     setPageNumber(clampPage(book.currentPage, book.pageCount));
     setPageCount(book.pageCount);
     pendingReflowFractionRef.current = book.reflowOffset > 0 ? book.reflowOffset : null;
@@ -412,12 +499,10 @@ export function ReaderView({
     []
   );
 
-  // Double-buffered render: keep old page calm on screen until incoming page is
-  // fully painted offscreen (or blitted in <1ms from adjacent-page cache)
+  // True dual-buffered render: paint the incoming page into the hidden slot while
+  // the outgoing page stays completely untouched, then swap & glide on the GPU compositor
   useEffect(() => {
     if (isLoadingDoc || !pdfDoc || isTextMode || stageSize.width <= 0 || stageSize.height <= 0) return;
-    const targetCanvas = canvasRef.current;
-    if (!targetCanvas) return;
 
     let cancelled = false;
     const makeKey = (p: number) =>
@@ -431,38 +516,20 @@ export function ReaderView({
       const cache = pageCacheRef.current;
       if (cache.has(key)) cache.delete(key);
       cache.set(key, entry);
-      while (cache.size > 7) {
+      while (cache.size > 9) {
         const oldestKey = cache.keys().next().value;
         if (!oldestKey) break;
         cache.delete(oldestKey);
       }
     };
 
-    const blitAndReveal = (entry: {
-      canvas: HTMLCanvasElement;
-      cssW: number;
-      cssH: number;
-      scale: number;
-    }) => {
-      const dir = pendingTurnDirRef.current;
-      pendingTurnDirRef.current = 'none';
-      if (dir !== 'none') {
-        startCrossDissolveFromCurrent(dir);
-      }
-      targetCanvas.width = entry.canvas.width;
-      targetCanvas.height = entry.canvas.height;
-      targetCanvas.style.width = `${entry.cssW}px`;
-      targetCanvas.style.height = `${entry.cssH}px`;
-      const ctx = targetCanvas.getContext('2d');
-      if (ctx) {
-        ctx.clearRect(0, 0, targetCanvas.width, targetCanvas.height);
-        ctx.drawImage(entry.canvas, 0, 0);
-      }
-      setIsRenderingPage(false);
-    };
-
-    const attachTextLayer = async (cssW: number, cssH: number, scale: number) => {
-      const tlContainer = textLayerRef.current;
+    const attachTextLayer = async (
+      slotIdx: 0 | 1,
+      cssW: number,
+      cssH: number,
+      scale: number
+    ) => {
+      const tlContainer = textLayerRefs.current[slotIdx];
       if (cancelled || !tlContainer) return;
       try {
         activeTextLayerRef.current?.cancel();
@@ -491,11 +558,53 @@ export function ReaderView({
       }
     };
 
+    const blitAndReveal = (entry: {
+      canvas: HTMLCanvasElement;
+      cssW: number;
+      cssH: number;
+      scale: number;
+    }): 0 | 1 => {
+      const dir = pendingTurnDirRef.current;
+      const swipeStartX = pendingSwipeStartXRef.current;
+      pendingTurnDirRef.current = 'none';
+      pendingSwipeStartXRef.current = 0;
+
+      const currentIdx = activeSlotRef.current;
+      const shouldAnimate = dir !== 'none' && Boolean(canvasRefs.current[currentIdx]?.width);
+      const targetIdx: 0 | 1 = shouldAnimate ? (currentIdx === 0 ? 1 : 0) : currentIdx;
+      const targetCanvas = canvasRefs.current[targetIdx];
+      const alreadyBlitted =
+        shouldAnimate &&
+        swipePreviewRef.current?.targetPage === pageNumber &&
+        swipePreviewRef.current?.slotIdx === targetIdx &&
+        Boolean(targetCanvas?.width);
+
+      if (targetCanvas && !alreadyBlitted) {
+        targetCanvas.width = entry.canvas.width;
+        targetCanvas.height = entry.canvas.height;
+        targetCanvas.style.width = `${entry.cssW}px`;
+        targetCanvas.style.height = `${entry.cssH}px`;
+        const ctx = targetCanvas.getContext('2d');
+        if (ctx) {
+          ctx.clearRect(0, 0, targetCanvas.width, targetCanvas.height);
+          ctx.drawImage(entry.canvas, 0, 0);
+        }
+      }
+
+      activeSlotRef.current = targetIdx;
+      if (shouldAnimate) {
+        runDualSlotSwap(currentIdx, targetIdx, dir, swipeStartX);
+      } else {
+        resetSlots(targetIdx);
+      }
+      return targetIdx;
+    };
+
     const scheduleAdjacentPrefetch = () => {
       if (prefetchTimerRef.current) window.clearTimeout(prefetchTimerRef.current);
       prefetchTimerRef.current = window.setTimeout(async () => {
         if (cancelled) return;
-        const neighbors = [pageNumber + 1, pageNumber - 1].filter(
+        const neighbors = [pageNumber + 1, pageNumber + 2, pageNumber - 1].filter(
           (p) => p >= 1 && p <= pdfDoc.numPages && !pageCacheRef.current.has(makeKey(p))
         );
         for (const nPage of neighbors) {
@@ -522,14 +631,14 @@ export function ReaderView({
             // Silent best-effort prefetch
           }
         }
-      }, 120);
+      }, 60);
     };
 
     const cached = pageCacheRef.current.get(activeKey);
     if (cached) {
       // Instant zero-flash blit from prefetched offscreen canvas
-      blitAndReveal(cached);
-      void attachTextLayer(cached.cssW, cached.cssH, cached.scale);
+      const slotIdx = blitAndReveal(cached);
+      void attachTextLayer(slotIdx, cached.cssW, cached.cssH, cached.scale);
       scheduleAdjacentPrefetch();
       return () => {
         cancelled = true;
@@ -538,7 +647,6 @@ export function ReaderView({
       };
     }
 
-    setIsRenderingPage(true);
     (async () => {
       try {
         renderTaskRef.current?.cancel();
@@ -560,8 +668,8 @@ export function ReaderView({
           scale: rendered.scale,
         };
         storeInCache(activeKey, entry);
-        blitAndReveal(entry);
-        void attachTextLayer(entry.cssW, entry.cssH, entry.scale);
+        const slotIdx = blitAndReveal(entry);
+        void attachTextLayer(slotIdx, entry.cssW, entry.cssH, entry.scale);
         scheduleAdjacentPrefetch();
       } catch (err) {
         const isCancel =
@@ -569,7 +677,7 @@ export function ReaderView({
           (err.name === 'RenderingCancelledException' || err.message.includes('Rendering cancelled'));
         if (!isCancel && !cancelled) {
           pendingTurnDirRef.current = 'none';
-          setIsRenderingPage(false);
+          pendingSwipeStartXRef.current = 0;
         }
       }
     })();
@@ -590,7 +698,8 @@ export function ReaderView({
     stageSize.width,
     stageSize.height,
     renderPageOffscreen,
-    startCrossDissolveFromCurrent,
+    runDualSlotSwap,
+    resetSlots,
   ]);
 
   // Listen for intentional text selection to show the floating Highlight/Search/Copy bar
@@ -756,51 +865,57 @@ export function ReaderView({
     setLookupState(null);
   }, []);
 
-  const goNext = useCallback(() => {
-    clearSelectionOverlays();
-    if (isTextMode) {
-      setReflowPageIdx((prev) => {
-        if (prev >= reflowTotalPages - 1) return prev;
-        const next = prev + 1;
-        setReflowTurnSeq((n) => n + 1);
-        const mappedPdfPage = clampPage(
-          Math.round((next / Math.max(1, reflowTotalPages - 1)) * (pageCount - 1)) + 1,
-          pageCount
-        );
-        setPageNumber(mappedPdfPage);
-        return next;
-      });
-    } else {
-      setPageNumber((prev) => {
-        if (prev >= pageCount) return prev;
-        pendingTurnDirRef.current = 'next';
-        return prev + 1;
-      });
-    }
-  }, [isTextMode, reflowTotalPages, pageCount, clearSelectionOverlays]);
+  const goNext = useCallback(
+    (swipeStartX = 0) => {
+      clearSelectionOverlays();
+      if (isTextMode) {
+        setReflowPageIdx((prev) => {
+          if (prev >= reflowTotalPages - 1) return prev;
+          const next = prev + 1;
+          const mappedPdfPage = clampPage(
+            Math.round((next / Math.max(1, reflowTotalPages - 1)) * (pageCount - 1)) + 1,
+            pageCount
+          );
+          setPageNumber(mappedPdfPage);
+          return next;
+        });
+      } else {
+        setPageNumber((prev) => {
+          if (prev >= pageCount) return prev;
+          pendingTurnDirRef.current = 'next';
+          pendingSwipeStartXRef.current = swipeStartX;
+          return prev + 1;
+        });
+      }
+    },
+    [isTextMode, reflowTotalPages, pageCount, clearSelectionOverlays]
+  );
 
-  const goPrev = useCallback(() => {
-    clearSelectionOverlays();
-    if (isTextMode) {
-      setReflowPageIdx((prev) => {
-        if (prev <= 0) return prev;
-        const next = prev - 1;
-        setReflowTurnSeq((n) => n + 1);
-        const mappedPdfPage = clampPage(
-          Math.round((next / Math.max(1, reflowTotalPages - 1)) * (pageCount - 1)) + 1,
-          pageCount
-        );
-        setPageNumber(mappedPdfPage);
-        return next;
-      });
-    } else {
-      setPageNumber((prev) => {
-        if (prev <= 1) return prev;
-        pendingTurnDirRef.current = 'prev';
-        return prev - 1;
-      });
-    }
-  }, [isTextMode, reflowTotalPages, pageCount, clearSelectionOverlays]);
+  const goPrev = useCallback(
+    (swipeStartX = 0) => {
+      clearSelectionOverlays();
+      if (isTextMode) {
+        setReflowPageIdx((prev) => {
+          if (prev <= 0) return prev;
+          const next = prev - 1;
+          const mappedPdfPage = clampPage(
+            Math.round((next / Math.max(1, reflowTotalPages - 1)) * (pageCount - 1)) + 1,
+            pageCount
+          );
+          setPageNumber(mappedPdfPage);
+          return next;
+        });
+      } else {
+        setPageNumber((prev) => {
+          if (prev <= 1) return prev;
+          pendingTurnDirRef.current = 'prev';
+          pendingSwipeStartXRef.current = swipeStartX;
+          return prev - 1;
+        });
+      }
+    },
+    [isTextMode, reflowTotalPages, pageCount, clearSelectionOverlays]
+  );
 
   const jumpToPdfPage = useCallback(
     (target: number) => {
@@ -808,11 +923,11 @@ export function ReaderView({
       const clamped = clampPage(target, pageCount);
       if (clamped !== pageNumber && !isTextMode) {
         pendingTurnDirRef.current = clamped > pageNumber ? 'next' : 'prev';
+        pendingSwipeStartXRef.current = 0;
       }
       setPageNumber(clamped);
       if (isTextMode && reflowTotalPages > 1) {
         const idx = Math.round(((clamped - 1) / Math.max(1, pageCount - 1)) * (reflowTotalPages - 1));
-        setReflowTurnSeq((n) => n + 1);
         setReflowPageIdx(Math.min(reflowTotalPages - 1, Math.max(0, idx)));
       } else {
         pendingReflowFractionRef.current = pageCount > 1 ? (clamped - 1) / (pageCount - 1) : 0;
@@ -914,14 +1029,75 @@ export function ReaderView({
   const handleTouchStart = (e: TouchEvent<HTMLDivElement>) => {
     if (e.touches.length !== 1) return;
     touchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+    liveDragXRef.current = 0;
   };
 
   const handleTouchMove = (e: TouchEvent<HTMLDivElement>) => {
     if (!touchStartRef.current || e.touches.length !== 1) return;
     const dx = e.touches[0].clientX - touchStartRef.current.x;
     const dy = e.touches[0].clientY - touchStartRef.current.y;
-    if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 10) {
-      setDragOffsetX(Math.max(-110, Math.min(110, dx * 0.55)));
+    if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 6) {
+      if (isTextMode) {
+        const clamped = Math.max(-180, Math.min(180, dx));
+        liveDragXRef.current = clamped;
+        setDragOffsetX(clamped);
+        return;
+      }
+
+      // Live 1:1 physical sheet drag with adjacent cached page attached right beside your finger
+      const width = stageRef.current?.clientWidth || window.innerWidth || 800;
+      const canMoveNext = pageNumber < pageCount;
+      const canMovePrev = pageNumber > 1;
+      const dampedDx =
+        (dx < 0 && !canMoveNext) || (dx > 0 && !canMovePrev)
+          ? dx * 0.22
+          : Math.max(-width, Math.min(width, dx));
+      liveDragXRef.current = dampedDx;
+
+      const activeIdx = activeSlotRef.current;
+      const backIdx: 0 | 1 = activeIdx === 0 ? 1 : 0;
+      const activeSlot = slotRefs.current[activeIdx];
+      const backSlot = slotRefs.current[backIdx];
+
+      if (activeSlot) {
+        cancelActiveAnims();
+        activeSlot.style.zIndex = '2';
+        activeSlot.style.visibility = 'visible';
+        activeSlot.style.transform = `translate3d(${dampedDx}px, 0, 0)`;
+      }
+
+      const targetPage = dampedDx < 0 ? pageNumber + 1 : pageNumber - 1;
+      if (backSlot) {
+        const cacheKey = `${targetPage}:${stageSize.width}x${stageSize.height}:${settings.fitMode}:${settings.zoom.toFixed(2)}`;
+        const entry =
+          targetPage >= 1 && targetPage <= pageCount
+            ? pageCacheRef.current.get(cacheKey)
+            : undefined;
+        if (entry) {
+          if (swipePreviewRef.current?.targetPage !== targetPage) {
+            const backCanvas = canvasRefs.current[backIdx];
+            if (backCanvas) {
+              backCanvas.width = entry.canvas.width;
+              backCanvas.height = entry.canvas.height;
+              backCanvas.style.width = `${entry.cssW}px`;
+              backCanvas.style.height = `${entry.cssH}px`;
+              const ctx = backCanvas.getContext('2d');
+              if (ctx) {
+                ctx.clearRect(0, 0, backCanvas.width, backCanvas.height);
+                ctx.drawImage(entry.canvas, 0, 0);
+              }
+            }
+            swipePreviewRef.current = { targetPage, slotIdx: backIdx };
+          }
+          const offset = dampedDx < 0 ? width + dampedDx : -width + dampedDx;
+          backSlot.style.zIndex = '1';
+          backSlot.style.visibility = 'visible';
+          backSlot.style.transform = `translate3d(${offset}px, 0, 0)`;
+        } else {
+          swipePreviewRef.current = null;
+          backSlot.style.visibility = 'hidden';
+        }
+      }
     }
   };
 
@@ -930,12 +1106,71 @@ export function ReaderView({
     const end = e.changedTouches[0];
     const dx = end.clientX - touchStartRef.current.x;
     const dy = end.clientY - touchStartRef.current.y;
+    const releasedX = liveDragXRef.current;
     touchStartRef.current = null;
-    setDragOffsetX(0);
+    liveDragXRef.current = 0;
 
-    const action = resolveSwipeAction(dx, dy, 40);
-    if (action === 'next') goNext();
-    else if (action === 'prev') goPrev();
+    const action = resolveSwipeAction(dx, dy, 38);
+    if (isTextMode) {
+      setDragOffsetX(0);
+      if (action === 'next') goNext();
+      else if (action === 'prev') goPrev();
+      return;
+    }
+
+    if (action === 'next' && pageNumber < pageCount) {
+      // Continue directly from finger position (100% seamless lockstep)
+      goNext(releasedX);
+    } else if (action === 'prev' && pageNumber > 1) {
+      goPrev(releasedX);
+    } else if (Math.abs(releasedX) > 1 || swipePreviewRef.current !== null) {
+      // Cancelled swipe gently glides both sheets back to rest
+      const width = stageRef.current?.clientWidth || window.innerWidth || 800;
+      const activeSlot = slotRefs.current[activeSlotRef.current];
+      const backIdx: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
+      const backSlot = slotRefs.current[backIdx];
+      const preview = swipePreviewRef.current;
+      swipePreviewRef.current = null;
+
+      if (Math.abs(releasedX) <= 1) {
+        resetSlots(activeSlotRef.current);
+      } else if (activeSlot && typeof activeSlot.animate === 'function') {
+        cancelActiveAnims();
+        const anims: Animation[] = [];
+        const springBack = activeSlot.animate(
+          [
+            { transform: `translate3d(${releasedX}px, 0, 0)` },
+            { transform: 'translate3d(0px, 0, 0)' },
+          ],
+          { duration: 200, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'forwards' }
+        );
+        anims.push(springBack);
+        springBack.onfinish = () => {
+          activeSlot.style.transform = 'translate3d(0px, 0, 0)';
+          springBack.cancel();
+        };
+        if (backSlot && preview) {
+          const fromOffset = releasedX < 0 ? width + releasedX : -width + releasedX;
+          const toOffset = releasedX < 0 ? width : -width;
+          const backAnim = backSlot.animate(
+            [
+              { transform: `translate3d(${fromOffset}px, 0, 0)` },
+              { transform: `translate3d(${toOffset}px, 0, 0)` },
+            ],
+            { duration: 200, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'forwards' }
+          );
+          anims.push(backAnim);
+          backAnim.onfinish = () => {
+            backSlot.style.visibility = 'hidden';
+            backSlot.style.transform = 'translate3d(100%, 0, 0)';
+            backAnim.cancel();
+          };
+        }
+        activeAnimsRef.current = anims;
+      } else {
+        resetSlots(activeSlotRef.current);
+      }
+    }
   };
 
   const displayCurrent = isTextMode ? reflowPageIdx + 1 : pageNumber;
@@ -955,16 +1190,6 @@ export function ReaderView({
       : scrubbingPage;
     return getChapterForPage(mappedPdf);
   }, [scrubbingPage, isTextMode, reflowTotalPages, pageCount, getChapterForPage]);
-
-  const ab = turnSeq % 2 === 0 ? 'a' : 'b';
-  const pageInClass =
-    turnDir === 'next' ? `page-in-next-${ab}` : turnDir === 'prev' ? `page-in-prev-${ab}` : '';
-  const ghostOutClass =
-    ghostActive === 'next'
-      ? `page-out-next-${ab}`
-      : ghostActive === 'prev'
-        ? `page-out-prev-${ab}`
-        : '';
 
   return (
     <div
@@ -1099,47 +1324,48 @@ export function ReaderView({
             </button>
           </div>
         ) : !isTextMode ? (
-          /* Double-buffered Original PDF Page View with calm cross-dissolve & selectable TextLayer */
-          <div
-            className="relative flex items-center justify-center w-full h-full"
-            style={{
-              transform: dragOffsetX ? `translate3d(${dragOffsetX}px, 0, 0)` : undefined,
-              transition: dragOffsetX ? 'none' : 'transform 260ms cubic-bezier(0.37, 0, 0.63, 1)',
-            }}
-          >
-            {/* Outgoing page centered behind incoming page for seamless zero-flash dissolve */}
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-              <canvas
-                ref={ghostCanvasRef}
-                aria-hidden="true"
-                className={`block max-w-none ${ghostActive !== 'none' ? ghostOutClass : 'opacity-0'}`}
-                style={{
-                  filter: getPdfCanvasFilter(settings.theme, settings.pdfInkMode),
-                  willChange: 'transform, opacity',
+          /* Solid side-by-side opaque PDF sheets (zero overlap, zero opacity flash, zero dimming) */
+          <div className="relative w-full h-full overflow-hidden">
+            {([0, 1] as const).map((slotIdx) => (
+              <div
+                key={slotIdx}
+                ref={(el) => {
+                  slotRefs.current[slotIdx] = el;
                 }}
-              />
-            </div>
-
-            {/* Active page canvas + aligned transparent selectable TextLayer (kept mounted!) */}
-            <div
-              className={`relative ${pageInClass}`}
-              style={{
-                willChange: 'transform, opacity',
-              }}
-            >
-              <canvas
-                ref={canvasRef}
-                data-testid="pdf-page-canvas"
-                className="block max-w-none"
+                data-page-slot={slotIdx}
+                className="absolute inset-0 flex items-center justify-center bg-[var(--bg-canvas)]"
                 style={{
-                  filter: getPdfCanvasFilter(settings.theme, settings.pdfInkMode),
+                  zIndex: slotIdx === 0 ? 2 : 1,
+                  visibility: slotIdx === 0 ? 'visible' : 'hidden',
+                  transform: slotIdx === 0 ? 'translate3d(0px, 0, 0)' : 'translate3d(100%, 0, 0)',
+                  pointerEvents: slotIdx === 0 ? 'auto' : 'none',
+                  willChange: 'transform',
                 }}
-              />
-              <div ref={textLayerRef} className="reads-text-layer" />
-            </div>
+              >
+                <div className="relative" style={{ contain: 'layout paint' }}>
+                  <canvas
+                    ref={(el) => {
+                      canvasRefs.current[slotIdx] = el;
+                    }}
+                    data-testid={slotIdx === 0 ? 'pdf-page-canvas' : 'pdf-page-canvas-alt'}
+                    className="block max-w-none"
+                    style={{
+                      filter: getPdfCanvasFilter(settings.theme, settings.pdfInkMode),
+                      transform: 'translateZ(0)',
+                    }}
+                  />
+                  <div
+                    ref={(el) => {
+                      textLayerRefs.current[slotIdx] = el;
+                    }}
+                    className="reads-text-layer"
+                  />
+                </div>
+              </div>
+            ))}
           </div>
         ) : (
-          /* Reflowed Horizontal Multi-Column Book View with highlights & smooth spring slide */
+          /* Reflowed Horizontal Multi-Column Book View with highlights & smooth compositor slide */
           <div className="w-full h-full flex items-center justify-center overflow-hidden">
             {isExtractingText ? (
               <p className="text-sm text-[var(--ink-secondary)]">Preparing text…</p>
@@ -1169,12 +1395,6 @@ export function ReaderView({
                 <div
                   ref={reflowColumnsRef}
                   className={`select-text ${
-                    reflowTurnSeq > 0 && !dragOffsetX
-                      ? reflowTurnSeq % 2 === 0
-                        ? 'reflow-settle-a'
-                        : 'reflow-settle-b'
-                      : ''
-                  } ${
                     settings.font === 'serif' ? 'font-reading-serif' : 'font-reading-sans'
                   }`}
                   style={{
@@ -1187,8 +1407,8 @@ export function ReaderView({
                     transform: `translate3d(${-reflowPageIdx * stride + dragOffsetX}px, 0, 0)`,
                     transition: dragOffsetX
                       ? 'none'
-                      : 'transform 420ms cubic-bezier(0.37, 0, 0.63, 1)',
-                    willChange: 'transform, opacity',
+                      : 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)',
+                    willChange: 'transform',
                     color: 'var(--ink-primary)',
                   }}
                 >
@@ -1267,7 +1487,7 @@ export function ReaderView({
           <button
             type="button"
             tabIndex={chromeVisible ? 0 : -1}
-            onClick={goPrev}
+            onClick={() => goPrev()}
             disabled={!canPrev}
             aria-label="Previous page"
             className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] disabled:opacity-30 active:scale-[0.94] transition-all shrink-0"
@@ -1321,7 +1541,7 @@ export function ReaderView({
           <button
             type="button"
             tabIndex={chromeVisible ? 0 : -1}
-            onClick={goNext}
+            onClick={() => goNext()}
             disabled={!canNext}
             aria-label="Next page"
             className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] disabled:opacity-30 active:scale-[0.94] transition-all shrink-0"

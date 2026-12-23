@@ -271,65 +271,7 @@ input[type="range"].reads-slider::-moz-range-thumb {
   --hl-slate-dot: #627c98;
 }
 
-/* Psychologically calm page turns: gentle overlapping cross-dissolve + subtle
-   directional breath (preserves spatial orientation without inducing eye-chase fatigue) */
-@keyframes reads-page-in-next-a {
-  0% { opacity: 0; transform: translate3d(14px, 0, 0); }
-  100% { opacity: 1; transform: translate3d(0, 0, 0); }
-}
-@keyframes reads-page-in-next-b {
-  0% { opacity: 0; transform: translate3d(14px, 0, 0); }
-  100% { opacity: 1; transform: translate3d(0, 0, 0); }
-}
-
-@keyframes reads-page-in-prev-a {
-  0% { opacity: 0; transform: translate3d(-14px, 0, 0); }
-  100% { opacity: 1; transform: translate3d(0, 0, 0); }
-}
-@keyframes reads-page-in-prev-b {
-  0% { opacity: 0; transform: translate3d(-14px, 0, 0); }
-  100% { opacity: 1; transform: translate3d(0, 0, 0); }
-}
-
-@keyframes reads-page-out-next-a {
-  0% { opacity: 1; transform: translate3d(0, 0, 0); }
-  100% { opacity: 0; transform: translate3d(-12px, 0, 0); }
-}
-@keyframes reads-page-out-next-b {
-  0% { opacity: 1; transform: translate3d(0, 0, 0); }
-  100% { opacity: 0; transform: translate3d(-12px, 0, 0); }
-}
-
-@keyframes reads-page-out-prev-a {
-  0% { opacity: 1; transform: translate3d(0, 0, 0); }
-  100% { opacity: 0; transform: translate3d(12px, 0, 0); }
-}
-@keyframes reads-page-out-prev-b {
-  0% { opacity: 1; transform: translate3d(0, 0, 0); }
-  100% { opacity: 0; transform: translate3d(12px, 0, 0); }
-}
-
-@keyframes reads-reflow-settle-a {
-  0% { opacity: 0.72; }
-  100% { opacity: 1; }
-}
-@keyframes reads-reflow-settle-b {
-  0% { opacity: 0.72; }
-  100% { opacity: 1; }
-}
-
-.page-in-next-a { animation: reads-page-in-next-a 420ms cubic-bezier(0.37, 0, 0.63, 1) both; }
-.page-in-next-b { animation: reads-page-in-next-b 420ms cubic-bezier(0.37, 0, 0.63, 1) both; }
-.page-in-prev-a { animation: reads-page-in-prev-a 420ms cubic-bezier(0.37, 0, 0.63, 1) both; }
-.page-in-prev-b { animation: reads-page-in-prev-b 420ms cubic-bezier(0.37, 0, 0.63, 1) both; }
-
-.page-out-next-a { animation: reads-page-out-next-a 380ms cubic-bezier(0.37, 0, 0.63, 1) forwards; }
-.page-out-next-b { animation: reads-page-out-next-b 380ms cubic-bezier(0.37, 0, 0.63, 1) forwards; }
-.page-out-prev-a { animation: reads-page-out-prev-a 380ms cubic-bezier(0.37, 0, 0.63, 1) forwards; }
-.page-out-prev-b { animation: reads-page-out-prev-b 380ms cubic-bezier(0.37, 0, 0.63, 1) forwards; }
-
-.reflow-settle-a { animation: reads-reflow-settle-a 400ms cubic-bezier(0.37, 0, 0.63, 1) both; }
-.reflow-settle-b { animation: reads-reflow-settle-b 400ms cubic-bezier(0.37, 0, 0.63, 1) both; }
+/* Page turns are driven by dual-slot Web Animations API in ReaderView for zero frame-order jerk. */
 
 /* pdf.js v6 selectable transparent textLayer overlay */
 .reads-text-layer {
