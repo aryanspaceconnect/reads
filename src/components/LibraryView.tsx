@@ -44,6 +44,7 @@ interface LibraryViewProps {
   uploadProgress: UploadProgress | null;
   syncingBookId: string | null;
   errorMessage: string | null;
+  localOnly?: boolean;
   onDismissError: () => void;
   onSignIn: () => void;
   onSignOut: () => void;
@@ -70,6 +71,7 @@ export function LibraryView({
   uploadProgress,
   syncingBookId,
   errorMessage,
+  localOnly = false,
   onDismissError,
   onSignIn,
   onSignOut,
@@ -273,21 +275,23 @@ export function LibraryView({
           </h1>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={onOpenArchive}
-              aria-label="Open archive"
-              title="Archive"
-              className="relative min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] active:scale-[0.95] transition-all"
-            >
-              <Lock className="w-[17px] h-[17px]" />
-              {archiveCount > 0 && (
-                <span
-                  aria-hidden="true"
-                  className="absolute top-2 right-2 w-1.5 h-1.5 rounded-full bg-[var(--accent)]"
-                />
-              )}
-            </button>
+            {!localOnly && (
+              <button
+                type="button"
+                onClick={onOpenArchive}
+                aria-label="Open archive"
+                title="Archive"
+                className="relative min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] active:scale-[0.95] transition-all"
+              >
+                <Lock className="w-[17px] h-[17px]" />
+                {archiveCount > 0 && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-2 right-2 w-1.5 h-1.5 rounded-full bg-[var(--accent)]"
+                  />
+                )}
+              </button>
+            )}
 
             <button
               type="button"
@@ -817,19 +821,21 @@ export function LibraryView({
                     </button>
                   )}
 
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      const target = menuBook.book;
-                      setMenuBook(null);
-                      onRequestArchiveBook(target);
-                    }}
-                    className="w-full min-h-[40px] px-3 flex items-center gap-2.5 rounded-xl text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] transition-colors"
-                  >
-                    <Lock className="w-4 h-4 text-[var(--ink-secondary)]" />
-                    <span>Move to Archive</span>
-                  </button>
+                  {!localOnly && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        const target = menuBook.book;
+                        setMenuBook(null);
+                        onRequestArchiveBook(target);
+                      }}
+                      className="w-full min-h-[40px] px-3 flex items-center gap-2.5 rounded-xl text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] transition-colors"
+                    >
+                      <Lock className="w-4 h-4 text-[var(--ink-secondary)]" />
+                      <span>Move to Archive</span>
+                    </button>
+                  )}
 
                   {confirmDelete ? (
                     <button

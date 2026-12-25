@@ -119,8 +119,13 @@ export default function App() {
     }
   }, []);
 
-  // Subscribe to Firebase Auth readiness gate
+  // Subscribe to Firebase Auth readiness gate (skipped in offline-only Android APK)
   useEffect(() => {
+    if (import.meta.env.VITE_OFFLINE_ONLY === 'true') {
+      setUser(null);
+      setAuthReady(false);
+      return;
+    }
     const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
@@ -391,6 +396,47 @@ export default function App() {
     },
     [user, cloudSyncEnabled]
   );
+
+  // Android WebView hooks: hardware back button and ACTION_VIEW incoming PDF files
+  useEffect(() => {
+    const win = window as unknown as {
+      __readsHandleBack?: () => boolean;
+      __readsOpenIncomingPdf?: (fileName: string, base64: string) => void;
+    };
+    win.__readsHandleBack = () => {
+      if (archiveOpen) {
+        setArchiveOpen(false);
+        setPendingArchiveBook(null);
+        setArchiveError(null);
+        return true;
+      }
+      if (activeBookId) {
+        setActiveBookId(null);
+        return true;
+      }
+      return false;
+    };
+    win.__readsOpenIncomingPdf = (fileName: string, base64: string) => {
+      try {
+        const binary = atob(base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        const safeName = fileName && fileName.toLowerCase().endsWith('.pdf')
+          ? fileName
+          : `${fileName || 'document'}.pdf`;
+        const file = new File([bytes], safeName, { type: 'application/pdf' });
+        void handleImportFile(file);
+      } catch {
+        setErrorMessage('Could not read the incoming PDF file.');
+      }
+    };
+    return () => {
+      delete win.__readsHandleBack;
+      delete win.__readsOpenIncomingPdf;
+    };
+  }, [activeBookId, archiveOpen, handleImportFile]);
 
   // Explicit 1-click upload for moving a local book to cloud storage
   const handleSyncBookToCloud = useCallback(
@@ -792,6 +838,7 @@ export default function App() {
           uploadProgress={uploadProgress}
           syncingBookId={syncingBookId}
           errorMessage={errorMessage}
+          localOnly={import.meta.env.VITE_OFFLINE_ONLY === 'true'}
           onDismissError={() => setErrorMessage(null)}
           onSignIn={() => void handleSignIn()}
           onSignOut={() => void handleSignOut()}

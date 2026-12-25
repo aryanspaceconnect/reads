@@ -78,7 +78,7 @@ async function testConnection() {
   }
 }
 
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && import.meta.env.VITE_OFFLINE_ONLY !== 'true') {
   void testConnection();
 }
 
