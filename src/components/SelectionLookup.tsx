@@ -53,8 +53,11 @@ export function SelectionToolbar({
 
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
-  const width = Math.min(316, vw - 20);
-  const height = noteOpen ? 132 : 46;
+  const isTouch =
+    typeof window !== 'undefined' &&
+    (window.matchMedia?.('(pointer: coarse)').matches || vw < 960);
+  const width = Math.min(340, vw - 24);
+  const height = noteOpen ? 132 : 48;
   const pos = computePopoverPosition({
     anchor,
     popoverWidth: width,
@@ -64,6 +67,26 @@ export function SelectionToolbar({
     gap: 12,
     preferSide: 'above',
   });
+
+  // On touch/Android WebView, Android draws its own Copy/Select all/Share bar directly
+  // above the selection and drag handles directly below it. Dock our toolbar cleanly
+  // at the opposite screen edge so nothing ever overlaps.
+  const selectionNearBottom = anchor.bottom > vh * 0.72;
+  const toolbarStyle = isTouch
+    ? {
+        left: '0px',
+        right: '0px',
+        marginInline: 'auto',
+        width: `${width}px`,
+        ...(selectionNearBottom
+          ? { top: 'max(16px, env(safe-area-inset-top))' }
+          : { bottom: 'max(20px, env(safe-area-inset-bottom))' }),
+      }
+    : {
+        left: `${pos.left}px`,
+        top: `${pos.top}px`,
+        width: `${width}px`,
+      };
 
   const handleCopy = async () => {
     try {
@@ -90,11 +113,7 @@ export function SelectionToolbar({
       onTouchStart={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
       className="morph-popover fixed z-50"
-      style={{
-        left: `${pos.left}px`,
-        top: `${pos.top}px`,
-        width: `${width}px`,
-      }}
+      style={toolbarStyle}
     >
       <Squircle
         radius={15}
