@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
-import { Bookmark, Trash2, X } from 'lucide-react';
+import { Bookmark, Check, Copy, Trash2, X } from 'lucide-react';
 import type { BookmarkEntry, HighlightEntry, OutlineItem, PdfInkMode, ThemeTone } from '../types';
 import { clampPage, getPdfCanvasFilter } from '../utils/readerMath';
 import { renderPageThumbnail } from '../utils/pdfEngine';
 import { Squircle } from './Squircle';
 import { SlidingSegment } from './SlidingSegment';
+import { getHighlightSwatch } from './SelectionLookup';
 
 interface ContentsDrawerProps {
   title: string;
@@ -51,6 +52,7 @@ export function ContentsDrawer({
   const hasNotes = bookmarks.length > 0 || highlights.length > 0;
   const [tab, setTab] = useState<IndexTab>(hasOutline ? 'chapters' : 'tiles');
   const [pageInput, setPageInput] = useState(String(currentPage));
+  const [exported, setExported] = useState(false);
   const [thumbs, setThumbs] = useState<Record<number, string>>(() => {
     const init: Record<number, string> = {};
     thumbnailCache.forEach((v, k) => {
@@ -135,8 +137,28 @@ export function ContentsDrawer({
   const tilePages = Array.from({ length: pageCount }, (_, i) => i + 1);
   const filterCss = getPdfCanvasFilter(theme, pdfInkMode === 'original' ? 'original' : 'tone');
 
-  const dotColor = (c: HighlightEntry['color']) =>
-    c === 'sage' ? 'var(--hl-sage-dot)' : c === 'slate' ? 'var(--hl-slate-dot)' : 'var(--hl-amber-dot)';
+  const dotColor = (c: HighlightEntry['color']) => getHighlightSwatch(c).dot;
+
+  const handleExportHighlights = async () => {
+    const sorted = [...highlights].sort((a, b) =>
+      a.page !== b.page ? a.page - b.page : a.createdAt - b.createdAt
+    );
+    const md = [
+      `# ${title} — Highlights`,
+      '',
+      ...sorted.map((hl) => {
+        const noteLine = hl.note ? `\n  - Note: ${hl.note}` : '';
+        return `- **p. ${hl.page}**: "${hl.text}"${noteLine}`;
+      }),
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(md);
+      setExported(true);
+      window.setTimeout(() => setExported(false), 1600);
+    } catch {
+      // Ignore clipboard failures
+    }
+  };
 
   return (
     <>
@@ -278,8 +300,27 @@ export function ContentsDrawer({
 
                 {highlights.length > 0 && (
                   <div className="space-y-1.5">
-                    <div className="px-1 text-[11px] font-medium text-[var(--ink-muted)]">
-                      Highlights
+                    <div className="px-1 flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-[var(--ink-muted)]">
+                        Highlights ({highlights.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleExportHighlights()}
+                        className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-secondary)] hover:text-[var(--accent)] transition-colors"
+                      >
+                        {exported ? (
+                          <>
+                            <Check className="w-3 h-3 text-[var(--accent)]" />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>Export MD</span>
+                          </>
+                        )}
+                      </button>
                     </div>
                     <ul className="space-y-1.5">
                       {highlights.map((hl) => (
@@ -288,8 +329,23 @@ export function ContentsDrawer({
                           className="rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] p-2.5 flex items-start gap-2"
                         >
                           <span
-                            className="w-2 h-2 rounded-full mt-1.5 shrink-0"
-                            style={{ backgroundColor: dotColor(hl.color) }}
+                            className="shrink-0 mt-1.5"
+                            style={
+                              hl.style === 'underline'
+                                ? {
+                                    width: '10px',
+                                    height: '2.5px',
+                                    borderRadius: '1px',
+                                    marginTop: '9px',
+                                    backgroundColor: dotColor(hl.color),
+                                  }
+                                : {
+                                    width: '8px',
+                                    height: '8px',
+                                    borderRadius: '9999px',
+                                    backgroundColor: dotColor(hl.color),
+                                  }
+                            }
                           />
                           <button
                             type="button"
@@ -302,8 +358,14 @@ export function ContentsDrawer({
                             <p className="text-xs leading-relaxed text-[var(--ink-primary)] line-clamp-3 font-reading-serif">
                               {hl.text}
                             </p>
+                            {hl.note && (
+                              <p className="text-[11px] leading-snug text-[var(--ink-secondary)] italic line-clamp-2">
+                                {hl.note}
+                              </p>
+                            )}
                             <span className="text-[11px] tabular-nums text-[var(--ink-muted)]">
                               Page {hl.page}
+                              {hl.style === 'underline' ? ' · Underline' : ''}
                             </span>
                           </button>
                           <button

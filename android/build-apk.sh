@@ -4,11 +4,37 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+VERSION_CODE="${VERSION_CODE:-2}"
+VERSION_NAME="${VERSION_NAME:-1.1.0}"
+
 VITE_OFFLINE_ONLY=true bun run build
-mkdir -p android/app/src/main/assets/www
+mkdir -p android/app/src/main/assets/www updates
 rm -rf android/app/src/main/assets/www/*
 cp -r dist/* android/app/src/main/assets/www/
 rm -rf android/app/src/main/assets/www/assets/aistudio
+
+cat > android/app/src/main/assets/www/version.json <<EOF
+{"versionCode":${VERSION_CODE},"versionName":"${VERSION_NAME}"}
+EOF
+
+# Package OTA web bundle zip so installed APKs fast-forward updates without re-downloading the APK
+python3 -c "
+import os, zipfile
+base = 'android/app/src/main/assets/www'
+with zipfile.ZipFile('updates/www.zip', 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+    for root, _, files in os.walk(base):
+        for f in files:
+            full = os.path.join(root, f)
+            arc = os.path.relpath(full, base)
+            zf.write(full, arc)
+"
+cat > updates/latest.json <<EOF
+{
+  "versionCode": ${VERSION_CODE},
+  "versionName": "${VERSION_NAME}",
+  "bundleUrl": "https://raw.githubusercontent.com/aryanspaceconnect/reads/main/updates/www.zip"
+}
+EOF
 
 SDK="${ANDROID_HOME:-/opt/android-sdk}"
 BT="$SDK/build-tools/35.0.0"
@@ -25,8 +51,8 @@ mkdir -p "$OUT/compiled_res" "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/apk"
   --manifest "$APP/AndroidManifest.xml" \
   --min-sdk-version 24 \
   --target-sdk-version 34 \
-  --version-code 1 \
-  --version-name "1.0.0" \
+  --version-code "$VERSION_CODE" \
+  --version-name "$VERSION_NAME" \
   --java "$OUT/gen" \
   -A "$APP/assets" \
   "$OUT/compiled_res.zip" \
@@ -63,5 +89,6 @@ fi
   "$OUT/apk/aligned.apk"
 
 rm -f reads.apk.idsig
+rm -rf "$OUT"
 "$BT/apksigner" verify reads.apk
-ls -lh reads.apk
+ls -lh reads.apk updates/www.zip updates/latest.json

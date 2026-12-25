@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
@@ -20,31 +21,48 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Toast;
 
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 public class MainActivity extends Activity {
 
     private static final String APP_HOST = "reads.local";
     private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
+    private static final String PREFS_NAME = "reads_ota_prefs";
+    private static final String KEY_BUNDLE_VERSION = "bundle_version";
+    private static final String OTA_MANIFEST_URL =
+            "https://raw.githubusercontent.com/aryanspaceconnect/reads/main/updates/latest.json";
 
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
     private boolean pageReady = false;
     private Uri pendingPdfUri = null;
+    private File otaDir;
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        otaDir = new File(getFilesDir(), "www_update");
 
         int bgColor = Color.parseColor("#121210");
         getWindow().getDecorView().setBackgroundColor(bgColor);
@@ -172,6 +190,152 @@ public class MainActivity extends Activity {
         }
 
         webView.loadUrl("https://" + APP_HOST + "/");
+        checkForOtaUpdate();
+    }
+
+    /**
+     * Fast-forward web bundle updates from GitHub without re-downloading the APK.
+     * Runs silently in the background; never blocks offline startup.
+     */
+    private void checkForOtaUpdate() {
+        ioExecutor.execute(() -> {
+            try {
+                int currentVersion = getInstalledBundleVersion();
+                String manifestJson = fetchText(OTA_MANIFEST_URL, 6000);
+                if (manifestJson == null) return;
+                JSONObject manifest = new JSONObject(manifestJson);
+                int remoteVersion = manifest.optInt("versionCode", 0);
+                String zipUrl = manifest.optString("bundleUrl", "");
+                if (remoteVersion <= currentVersion || zipUrl.isEmpty()) return;
+                if (!zipUrl.startsWith("https://")) return;
+
+                File tmpDir = new File(getFilesDir(), "www_update_tmp");
+                deleteRecursive(tmpDir);
+                if (!tmpDir.mkdirs()) return;
+
+                HttpURLConnection conn = (HttpURLConnection) new URL(zipUrl).openConnection();
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(20000);
+                conn.setInstanceFollowRedirects(true);
+                if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) {
+                    deleteRecursive(tmpDir);
+                    return;
+                }
+
+                String canonicalRoot = tmpDir.getCanonicalPath() + File.separator;
+                try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(conn.getInputStream()))) {
+                    ZipEntry entry;
+                    byte[] buffer = new byte[8192];
+                    while ((entry = zis.getNextEntry()) != null) {
+                        File outFile = new File(tmpDir, entry.getName());
+                        if (!outFile.getCanonicalPath().startsWith(canonicalRoot)) {
+                            deleteRecursive(tmpDir);
+                            return; // Protect against zip-slip
+                        }
+                        if (entry.isDirectory()) {
+                            outFile.mkdirs();
+                        } else {
+                            File parent = outFile.getParentFile();
+                            if (parent != null && !parent.exists()) parent.mkdirs();
+                            try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                                int len;
+                                while ((len = zis.read(buffer)) != -1) {
+                                    fos.write(buffer, 0, len);
+                                }
+                            }
+                        }
+                        zis.closeEntry();
+                    }
+                } finally {
+                    conn.disconnect();
+                }
+
+                File indexCheck = new File(tmpDir, "index.html");
+                if (!indexCheck.exists() || indexCheck.length() == 0) {
+                    deleteRecursive(tmpDir);
+                    return;
+                }
+
+                File backupDir = new File(getFilesDir(), "www_update_old");
+                deleteRecursive(backupDir);
+                if (otaDir.exists()) {
+                    otaDir.renameTo(backupDir);
+                }
+                if (tmpDir.renameTo(otaDir)) {
+                    deleteRecursive(backupDir);
+                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                            .edit()
+                            .putInt(KEY_BUNDLE_VERSION, remoteVersion)
+                            .apply();
+                    String versionName = manifest.optString("versionName", "latest");
+                    runOnUiThread(() -> {
+                        if (!isDestroyed()) {
+                            Toast.makeText(
+                                    MainActivity.this,
+                                    "Updated reads to " + versionName,
+                                    Toast.LENGTH_SHORT
+                            ).show();
+                            webView.reload();
+                        }
+                    });
+                } else {
+                    if (backupDir.exists()) backupDir.renameTo(otaDir);
+                    deleteRecursive(tmpDir);
+                }
+            } catch (Exception ignored) {
+                // Silent offline fallback
+            }
+        });
+    }
+
+    private int getInstalledBundleVersion() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        int saved = prefs.getInt(KEY_BUNDLE_VERSION, 0);
+        int bundled = 0;
+        try (InputStream in = getAssets().open("www/version.json")) {
+            String text = readStreamText(in);
+            bundled = new JSONObject(text).optInt("versionCode", 0);
+        } catch (Exception ignored) {
+        }
+        return Math.max(saved, bundled);
+    }
+
+    private String fetchText(String urlStr, int timeoutMs) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setConnectTimeout(timeoutMs);
+        conn.setReadTimeout(timeoutMs);
+        conn.setUseCaches(false);
+        try {
+            if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) return null;
+            try (InputStream in = conn.getInputStream()) {
+                return readStreamText(in);
+            }
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private String readStreamText(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[2048];
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            out.write(buf, 0, n);
+        }
+        return out.toString(StandardCharsets.UTF_8.name());
+    }
+
+    private void deleteRecursive(File file) {
+        if (file == null || !file.exists()) return;
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    deleteRecursive(child);
+                }
+            }
+        }
+        file.delete();
     }
 
     @Override
@@ -304,6 +468,34 @@ public class MainActivity extends Activity {
         String cleanPath = rawPath.replaceFirst("^/+", "");
         if (cleanPath.isEmpty()) cleanPath = "index.html";
         if (cleanPath.contains("..")) return null;
+
+        // Serve OTA-updated web bundle first if present, falling back to bundled APK assets
+        if (otaDir != null && otaDir.exists()) {
+            File candidate = new File(otaDir, cleanPath);
+            if (candidate.isFile()) {
+                try {
+                    return new WebResourceResponse(
+                            guessMimeType(cleanPath),
+                            "UTF-8",
+                            new FileInputStream(candidate)
+                    );
+                } catch (IOException ignored) {
+                }
+            } else if (!cleanPath.contains(".")) {
+                File spa = new File(otaDir, "index.html");
+                if (spa.isFile()) {
+                    try {
+                        return new WebResourceResponse(
+                                "text/html",
+                                "UTF-8",
+                                new FileInputStream(spa)
+                        );
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+        }
+
         String assetPath = "www/" + cleanPath;
         try {
             InputStream stream = getAssets().open(assetPath);

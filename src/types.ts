@@ -18,13 +18,26 @@ export interface BookmarkEntry {
   createdAt: number;
 }
 
-export type HighlightColor = 'amber' | 'sage' | 'slate';
+export type HighlightColor = 'amber' | 'sage' | 'slate' | 'rose' | 'lavender';
+
+export type HighlightStyle = 'fill' | 'underline';
+
+/** Normalized 0..1 page-space rectangle so PDF highlights survive zoom/resize/rotation */
+export interface HighlightRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
 
 export interface HighlightEntry {
   id: string;
   page: number;
   text: string;
   color: HighlightColor;
+  style?: HighlightStyle;
+  note?: string;
+  rects?: HighlightRect[];
   createdAt: number;
 }
 

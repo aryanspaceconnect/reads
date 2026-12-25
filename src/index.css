@@ -253,40 +253,88 @@ input[type="range"].reads-slider::-moz-range-thumb {
 :root,
 [data-theme="night"],
 [data-theme="charcoal"] {
-  --hl-amber: rgba(196, 158, 92, 0.28);
+  --hl-amber: rgba(196, 158, 92, 0.30);
   --hl-amber-dot: #c49e5c;
-  --hl-sage: rgba(124, 158, 130, 0.28);
+  --hl-sage: rgba(124, 158, 130, 0.30);
   --hl-sage-dot: #7c9e82;
-  --hl-slate: rgba(132, 152, 174, 0.3);
+  --hl-slate: rgba(132, 152, 174, 0.32);
   --hl-slate-dot: #8498ae;
+  --hl-rose: rgba(186, 118, 118, 0.30);
+  --hl-rose-dot: #ba7676;
+  --hl-lavender: rgba(154, 136, 184, 0.30);
+  --hl-lavender-dot: #9a88b8;
 }
 
 [data-theme="paper"],
 [data-theme="sepia"] {
-  --hl-amber: rgba(188, 146, 68, 0.28);
+  --hl-amber: rgba(188, 146, 68, 0.32);
   --hl-amber-dot: #b58939;
-  --hl-sage: rgba(94, 138, 102, 0.26);
+  --hl-sage: rgba(94, 138, 102, 0.28);
   --hl-sage-dot: #5e8a66;
-  --hl-slate: rgba(98, 124, 152, 0.26);
+  --hl-slate: rgba(98, 124, 152, 0.28);
   --hl-slate-dot: #627c98;
+  --hl-rose: rgba(176, 98, 98, 0.26);
+  --hl-rose-dot: #a95a5a;
+  --hl-lavender: rgba(124, 102, 162, 0.26);
+  --hl-lavender-dot: #76609c;
+}
+
+/* Keep selections strictly inside active readable text layers */
+.reads-reader-stage {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.reads-selectable-text {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* Saved PDF highlight overlay layer (sits between canvas and transparent textLayer) */
+.reads-highlight-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.reads-highlight-rect {
+  position: absolute;
+  border-radius: 3px;
+  pointer-events: auto;
+  cursor: pointer;
+  transition: opacity 120ms ease;
+}
+
+.reads-highlight-rect--underline {
+  border-radius: 0;
+  background: transparent !important;
+  border-bottom: 2px solid var(--hl-dot-color, var(--accent));
 }
 
 /* Page turns are driven by dual-slot Web Animations API in ReaderView for zero frame-order jerk. */
 
-/* pdf.js v6 selectable transparent textLayer overlay */
+/* Exact pdf.js v6 selectable transparent textLayer overlay */
 .reads-text-layer {
+  color-scheme: only light;
   position: absolute;
   inset: 0;
-  overflow: hidden;
+  overflow: clip;
+  opacity: 1;
   text-align: initial;
   line-height: 1;
   letter-spacing: normal;
   word-spacing: normal;
   -webkit-text-size-adjust: none;
+  -moz-text-size-adjust: none;
   text-size-adjust: none;
+  forced-color-adjust: none;
   transform-origin: 0 0;
+  caret-color: transparent;
   user-select: text;
   -webkit-user-select: text;
+  font-family: sans-serif;
   z-index: 2;
   --min-font-size: 1;
   --text-scale-factor: calc(var(--total-scale-factor, 1) * var(--min-font-size));
@@ -299,8 +347,30 @@ input[type="range"].reads-slider::-moz-range-thumb {
   white-space: pre;
   cursor: text;
   transform-origin: 0% 0%;
-  user-select: text;
   -webkit-user-select: text;
+  -moz-user-select: text;
+  user-select: text;
+}
+
+.reads-text-layer > :not(.markedContent),
+.reads-text-layer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x))
+    scale(var(--min-font-size-inv));
+}
+
+.reads-text-layer .markedContent {
+  display: contents;
+}
+
+.reads-text-layer span[role="img"] {
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
 }
 
 .reads-text-layer ::selection {
@@ -314,7 +384,12 @@ input[type="range"].reads-slider::-moz-range-thumb {
   inset: 100% 0 0;
   z-index: 0;
   cursor: default;
+  -webkit-user-select: none;
   user-select: none;
+}
+
+.reads-text-layer .endOfContent.active {
+  top: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -45,7 +45,13 @@ import { loadHighlights, loadPdfBytes, saveHighlights } from '../utils/storage';
 import { DisplayPanel } from './DisplayPanel';
 import { ContentsDrawer } from './ContentsDrawer';
 import { SlidingSegment } from './SlidingSegment';
-import { LookupPopover, SelectionToolbar } from './SelectionLookup';
+import {
+  HighlightEditorPopover,
+  LookupPopover,
+  SelectionToolbar,
+  getHighlightSwatch,
+} from './SelectionLookup';
+import type { HighlightRect, HighlightStyle } from '../types';
 
 interface ReaderViewProps {
   book: BookRecord;
@@ -62,18 +68,65 @@ interface ActiveSelection {
   text: string;
   context: string;
   rect: RectBox;
+  normalizedRects?: HighlightRect[];
+}
+
+/** Capture normalized 0..1 page-space rects for a Selection Range relative to a container, merging adjacent fragments on the same line */
+function captureNormalizedRects(range: Range, container: HTMLElement | null): HighlightRect[] {
+  if (!container) return [];
+  const base = container.getBoundingClientRect();
+  if (base.width <= 0 || base.height <= 0) return [];
+  const raw = Array.from(range.getClientRects())
+    .filter((r) => r.width > 1 && r.height > 1)
+    .map((r) => ({
+      x: Math.max(0, Math.min(1, (r.left - base.left) / base.width)),
+      y: Math.max(0, Math.min(1, (r.top - base.top) / base.height)),
+      w: Math.max(0, Math.min(1, r.width / base.width)),
+      h: Math.max(0, Math.min(1, r.height / base.height)),
+    }))
+    .filter((r) => r.w > 0.002 && r.h > 0.002 && r.x < 1 && r.y < 1);
+
+  if (raw.length === 0) return [];
+  raw.sort((a, b) => (Math.abs(a.y - b.y) > 0.006 ? a.y - b.y : a.x - b.x));
+
+  const merged: HighlightRect[] = [];
+  for (const r of raw) {
+    const prev = merged[merged.length - 1];
+    if (
+      prev &&
+      Math.abs(prev.y - r.y) < Math.max(prev.h, r.h) * 0.45 &&
+      r.x <= prev.x + prev.w + 0.012
+    ) {
+      const x1 = Math.min(prev.x, r.x);
+      const y1 = Math.min(prev.y, r.y);
+      const x2 = Math.max(prev.x + prev.w, r.x + r.w);
+      const y2 = Math.max(prev.y + prev.h, r.y + r.h);
+      prev.x = x1;
+      prev.y = y1;
+      prev.w = x2 - x1;
+      prev.h = y2 - y1;
+    } else {
+      merged.push({ ...r });
+    }
+  }
+  return merged.slice(0, 60);
 }
 
 function renderTextWithHighlights(text: string, highlights: HighlightEntry[]): ReactNode {
   if (highlights.length === 0) return text;
 
-  const ranges: Array<{ start: number; end: number; color: HighlightColor }> = [];
+  const ranges: Array<{ start: number; end: number; color: HighlightColor; style: HighlightStyle }> = [];
   for (const hl of highlights) {
     const needle = hl.text.trim();
     if (needle.length < 2) continue;
     const idx = text.indexOf(needle);
     if (idx !== -1) {
-      ranges.push({ start: idx, end: idx + needle.length, color: hl.color });
+      ranges.push({
+        start: idx,
+        end: idx + needle.length,
+        color: hl.color,
+        style: hl.style ?? 'fill',
+      });
     }
   }
   if (ranges.length === 0) return text;
@@ -87,17 +140,16 @@ function renderTextWithHighlights(text: string, highlights: HighlightEntry[]): R
     if (r.start > cursor) {
       nodes.push(text.slice(cursor, r.start));
     }
-    const bg =
-      r.color === 'sage'
-        ? 'var(--hl-sage)'
-        : r.color === 'slate'
-          ? 'var(--hl-slate)'
-          : 'var(--hl-amber)';
+    const swatch = getHighlightSwatch(r.color);
     nodes.push(
       <mark
         key={`${r.start}-${i}`}
         className="rounded-[3px] px-[1px] text-inherit"
-        style={{ backgroundColor: bg }}
+        style={
+          r.style === 'underline'
+            ? { backgroundColor: 'transparent', borderBottom: `2px solid ${swatch.dot}` }
+            : { backgroundColor: swatch.fill }
+        }
       >
         {text.slice(r.start, r.end)}
       </mark>
@@ -135,6 +187,10 @@ export function ReaderView({
 
   // Selection toolbar & non-overlapping phrase search lookup state
   const [selection, setSelection] = useState<ActiveSelection | null>(null);
+  const [editingHighlight, setEditingHighlight] = useState<{
+    entry: HighlightEntry;
+    rect: RectBox;
+  } | null>(null);
   const [lookupState, setLookupState] = useState<{
     query: string;
     anchor: RectBox;
@@ -199,12 +255,19 @@ export function ReaderView({
     pageCacheRef.current.clear();
     pendingTurnDirRef.current = 'none';
     setSelection(null);
+    setEditingHighlight(null);
     setLookupState(null);
   }, [book.id]);
 
   // Persist highlights per book
   const addHighlight = useCallback(
-    (text: string, color: HighlightColor) => {
+    (
+      text: string,
+      color: HighlightColor,
+      style: HighlightStyle = 'fill',
+      note?: string,
+      rects?: HighlightRect[]
+    ) => {
       const cleaned = text.replace(/\s+/g, ' ').trim();
       if (!cleaned) return;
       const entry: HighlightEntry = {
@@ -212,10 +275,13 @@ export function ReaderView({
         page: pageNumber,
         text: cleaned.slice(0, 420),
         color,
+        style,
+        note: note?.trim() || undefined,
+        rects: rects && rects.length > 0 ? rects : undefined,
         createdAt: Date.now(),
       };
       setHighlights((prev) => {
-        const next = [entry, ...prev].slice(0, 200);
+        const next = [entry, ...prev].slice(0, 300);
         saveHighlights(book.id, next);
         return next;
       });
@@ -225,6 +291,20 @@ export function ReaderView({
     [book.id, pageNumber]
   );
 
+  const updateHighlight = useCallback(
+    (id: string, patch: Partial<Pick<HighlightEntry, 'color' | 'style' | 'note'>>) => {
+      setHighlights((prev) => {
+        const next = prev.map((h) => (h.id === id ? { ...h, ...patch } : h));
+        saveHighlights(book.id, next);
+        return next;
+      });
+      setEditingHighlight((prev) =>
+        prev && prev.entry.id === id ? { ...prev, entry: { ...prev.entry, ...patch } } : prev
+      );
+    },
+    [book.id]
+  );
+
   const removeHighlight = useCallback(
     (id: string) => {
       setHighlights((prev) => {
@@ -232,6 +312,7 @@ export function ReaderView({
         saveHighlights(book.id, next);
         return next;
       });
+      setEditingHighlight((prev) => (prev?.entry.id === id ? null : prev));
     },
     [book.id]
   );
@@ -726,9 +807,13 @@ export function ReaderView({
           setSelection(null);
           return;
         }
+        const tl =
+          !isTextMode ? textLayerRefs.current[activeSlotRef.current] : null;
+        const normalizedRects = tl ? captureNormalizedRects(range, tl) : undefined;
         const nodeText = range.commonAncestorContainer.textContent ?? '';
+        setEditingHighlight(null);
         setSelection({
-          text: text.slice(0, 260),
+          text: text.slice(0, 420),
           context: nodeText.replace(/\s+/g, ' ').trim().slice(0, 280),
           rect: {
             left: rect.left,
@@ -736,6 +821,7 @@ export function ReaderView({
             right: rect.right,
             bottom: rect.bottom,
           },
+          normalizedRects,
         });
       }, 120);
     };
@@ -745,7 +831,7 @@ export function ReaderView({
       if (debounceTimer) window.clearTimeout(debounceTimer);
       document.removeEventListener('selectionchange', onSelectionChange);
     };
-  }, [panel, lookupState]);
+  }, [panel, lookupState, isTextMode]);
 
   const handleSearchSelection = useCallback(async () => {
     if (!selection) return;
@@ -753,6 +839,14 @@ export function ReaderView({
     const context = selection.context;
     const anchor = selection.rect;
     setSelection(null);
+    if (import.meta.env.VITE_OFFLINE_ONLY === 'true') {
+      window.open(
+        `https://www.google.com/search?q=${encodeURIComponent(query)}`,
+        '_blank',
+        'noopener,noreferrer'
+      );
+      return;
+    }
     setLookupState({ query, anchor, loading: true, result: null, error: null });
     try {
       const result = await lookupPhrase(query, context);
@@ -1013,7 +1107,7 @@ export function ReaderView({
     if (sel && sel.toString().trim().length > 0) return;
 
     const target = e.target as HTMLElement;
-    if (target.closest('button, input, a, aside, [role="dialog"], [role="toolbar"]')) return;
+    if (target.closest('button, input, a, aside, [role="dialog"], [role="toolbar"], .reads-highlight-rect')) return;
 
     const rect = e.currentTarget.getBoundingClientRect();
     const zone = resolveTapZone(e.clientX, rect.left, rect.width);
@@ -1022,18 +1116,29 @@ export function ReaderView({
     } else if (zone === 'next') {
       goNext();
     } else {
+      setEditingHighlight(null);
       setChromeVisible((v) => !v);
     }
   };
 
   const handleTouchStart = (e: TouchEvent<HTMLDivElement>) => {
     if (e.touches.length !== 1) return;
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.toString().trim().length > 0) {
+      touchStartRef.current = null;
+      return;
+    }
     touchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
     liveDragXRef.current = 0;
   };
 
   const handleTouchMove = (e: TouchEvent<HTMLDivElement>) => {
     if (!touchStartRef.current || e.touches.length !== 1) return;
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.toString().trim().length > 0) {
+      touchStartRef.current = null;
+      return;
+    }
     const dx = e.touches[0].clientX - touchStartRef.current.x;
     const dy = e.touches[0].clientY - touchStartRef.current.y;
     if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 6) {
@@ -1306,7 +1411,7 @@ export function ReaderView({
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
-        className={`flex-1 relative w-full h-full flex items-center justify-center pt-12 pb-12 ${
+        className={`reads-reader-stage flex-1 relative w-full h-full flex items-center justify-center pt-12 pb-12 ${
           needsScrollInPageMode ? 'overflow-auto' : 'overflow-hidden'
         }`}
       >
@@ -1326,43 +1431,87 @@ export function ReaderView({
         ) : !isTextMode ? (
           /* Solid side-by-side opaque PDF sheets (zero overlap, zero opacity flash, zero dimming) */
           <div className="relative w-full h-full overflow-hidden">
-            {([0, 1] as const).map((slotIdx) => (
-              <div
-                key={slotIdx}
-                ref={(el) => {
-                  slotRefs.current[slotIdx] = el;
-                }}
-                data-page-slot={slotIdx}
-                className="absolute inset-0 flex items-center justify-center bg-[var(--bg-canvas)]"
-                style={{
-                  zIndex: slotIdx === 0 ? 2 : 1,
-                  visibility: slotIdx === 0 ? 'visible' : 'hidden',
-                  transform: slotIdx === 0 ? 'translate3d(0px, 0, 0)' : 'translate3d(100%, 0, 0)',
-                  pointerEvents: slotIdx === 0 ? 'auto' : 'none',
-                  willChange: 'transform',
-                }}
-              >
-                <div className="relative" style={{ contain: 'layout paint' }}>
-                  <canvas
-                    ref={(el) => {
-                      canvasRefs.current[slotIdx] = el;
-                    }}
-                    data-testid={slotIdx === 0 ? 'pdf-page-canvas' : 'pdf-page-canvas-alt'}
-                    className="block max-w-none"
-                    style={{
-                      filter: getPdfCanvasFilter(settings.theme, settings.pdfInkMode),
-                      transform: 'translateZ(0)',
-                    }}
-                  />
-                  <div
-                    ref={(el) => {
-                      textLayerRefs.current[slotIdx] = el;
-                    }}
-                    className="reads-text-layer"
-                  />
+            {([0, 1] as const).map((slotIdx) => {
+              const isActiveSlot = activeSlotRef.current === slotIdx;
+              const pageHighlights = isActiveSlot
+                ? highlights.filter((h) => h.page === pageNumber && h.rects && h.rects.length > 0)
+                : [];
+              return (
+                <div
+                  key={slotIdx}
+                  ref={(el) => {
+                    slotRefs.current[slotIdx] = el;
+                  }}
+                  data-page-slot={slotIdx}
+                  className="absolute inset-0 flex items-center justify-center bg-[var(--bg-canvas)]"
+                  style={{
+                    zIndex: slotIdx === 0 ? 2 : 1,
+                    visibility: slotIdx === 0 ? 'visible' : 'hidden',
+                    transform: slotIdx === 0 ? 'translate3d(0px, 0, 0)' : 'translate3d(100%, 0, 0)',
+                    pointerEvents: slotIdx === 0 ? 'auto' : 'none',
+                    willChange: 'transform',
+                  }}
+                >
+                  <div className="relative" style={{ contain: 'layout paint' }}>
+                    <canvas
+                      ref={(el) => {
+                        canvasRefs.current[slotIdx] = el;
+                      }}
+                      data-testid={slotIdx === 0 ? 'pdf-page-canvas' : 'pdf-page-canvas-alt'}
+                      className="block max-w-none"
+                      style={{
+                        filter: getPdfCanvasFilter(settings.theme, settings.pdfInkMode),
+                        transform: 'translateZ(0)',
+                      }}
+                    />
+                    {/* Persistent pixel-accurate saved highlight overlays */}
+                    <div className="reads-highlight-layer" aria-hidden="true">
+                      {pageHighlights.map((hl) => {
+                        const swatch = getHighlightSwatch(hl.color);
+                        const isUnderline = hl.style === 'underline';
+                        return hl.rects!.map((r, rIdx) => (
+                          <div
+                            key={`${hl.id}-${rIdx}`}
+                            className={`reads-highlight-rect ${
+                              isUnderline ? 'reads-highlight-rect--underline' : ''
+                            }`}
+                            style={{
+                              left: `${r.x * 100}%`,
+                              top: `${r.y * 100}%`,
+                              width: `${r.w * 100}%`,
+                              height: `${r.h * 100}%`,
+                              backgroundColor: isUnderline ? 'transparent' : swatch.fill,
+                              ['--hl-dot-color' as string]: swatch.dot,
+                            }}
+                            title={hl.note ? `Note: ${hl.note}` : 'Tap to edit highlight'}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const box = e.currentTarget.getBoundingClientRect();
+                              setSelection(null);
+                              setEditingHighlight({
+                                entry: hl,
+                                rect: {
+                                  left: box.left,
+                                  top: box.top,
+                                  right: box.right,
+                                  bottom: box.bottom,
+                                },
+                              });
+                            }}
+                          />
+                        ));
+                      })}
+                    </div>
+                    <div
+                      ref={(el) => {
+                        textLayerRefs.current[slotIdx] = el;
+                      }}
+                      className="reads-text-layer"
+                    />
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         ) : (
           /* Reflowed Horizontal Multi-Column Book View with highlights & smooth compositor slide */
@@ -1386,7 +1535,7 @@ export function ReaderView({
               <div
                 ref={reflowViewportRef}
                 data-testid="reflow-viewport"
-                className="overflow-hidden relative"
+                className="overflow-hidden relative reads-selectable-text"
                 style={{
                   width: `${columnWidth}px`,
                   height: `${reflowContentHeight}px`,
@@ -1567,9 +1716,22 @@ export function ReaderView({
         <SelectionToolbar
           text={selection.text}
           anchor={selection.rect}
-          onHighlight={(color) => addHighlight(selection.text, color)}
+          onHighlight={(color, style, note) =>
+            addHighlight(selection.text, color, style, note, selection.normalizedRects)
+          }
           onSearch={() => void handleSearchSelection()}
           onClose={() => setSelection(null)}
+        />
+      )}
+
+      {/* Floating Highlight Editor when tapping a saved PDF highlight */}
+      {editingHighlight && !selection && !lookupState && panel === 'none' && (
+        <HighlightEditorPopover
+          highlight={editingHighlight.entry}
+          anchor={editingHighlight.rect}
+          onUpdate={updateHighlight}
+          onDelete={removeHighlight}
+          onClose={() => setEditingHighlight(null)}
         />
       )}
 
