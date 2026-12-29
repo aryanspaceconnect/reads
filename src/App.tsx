@@ -31,6 +31,7 @@ import {
   toggleThemePolarity,
 } from './utils/readerMath';
 import { inspectPdf } from './utils/pdfEngine';
+import { detectFileType, parseDocumentBytes } from './utils/docParser';
 import {
   createSampleRecords,
   deletePdfBytes,
@@ -246,14 +247,13 @@ export default function App() {
   const handleImportFile = useCallback(
     async (file: File) => {
       setErrorMessage(null);
-      const looksLikePdf =
-        file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-      if (!looksLikePdf) {
-        setErrorMessage('Please choose a PDF file.');
+      const fileType = detectFileType(file.name, file.type);
+      if (!fileType) {
+        setErrorMessage('Please choose a PDF, Markdown (.md), or DOCX file.');
         return;
       }
       if (file.size > 25 * 1024 * 1024) {
-        setErrorMessage('PDF exceeds the 25 MB upload limit.');
+        setErrorMessage('File exceeds the 25 MB limit.');
         return;
       }
 
@@ -268,6 +268,39 @@ export default function App() {
       try {
         const buffer = await file.arrayBuffer();
         const bytes = new Uint8Array(buffer);
+
+        // Non-PDF documents (Markdown & DOCX) are always parsed & stored on-device
+        if (fileType !== 'pdf') {
+          const parsed = await parseDocumentBytes(fileType, bytes, file.name);
+          setUploadProgress({
+            fileName: file.name,
+            phase: 'saving',
+            loaded: bytes.byteLength,
+            total: bytes.byteLength,
+            percent: 100,
+          });
+          const id = `${fileType}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          await savePdfBytes(id, bytes);
+          const localBook: BookRecord = {
+            id,
+            title: parsed.title,
+            author: parsed.author,
+            fileName: file.name,
+            fileType,
+            fileSize: bytes.byteLength,
+            pageCount: parsed.estimatedPages,
+            currentPage: 1,
+            reflowOffset: 0,
+            addedAt: Date.now(),
+            lastOpenedAt: Date.now(),
+            bookmarks: [],
+            isCloud: false,
+          };
+          setBooks((prev) => [localBook, ...prev]);
+          setActiveBookId(id);
+          return;
+        }
+
         const header = new TextDecoder('latin1').decode(bytes.subarray(0, 5));
         if (!header.startsWith('%PDF-')) {
           throw new Error('This file does not appear to be a valid PDF.');
@@ -423,10 +456,18 @@ export default function App() {
         for (let i = 0; i < binary.length; i += 1) {
           bytes[i] = binary.charCodeAt(i);
         }
-        const safeName = fileName && fileName.toLowerCase().endsWith('.pdf')
-          ? fileName
-          : `${fileName || 'document'}.pdf`;
-        const file = new File([bytes], safeName, { type: 'application/pdf' });
+        const safeName =
+          fileName && detectFileType(fileName)
+            ? fileName
+            : `${fileName || 'document'}.pdf`;
+        const detected = detectFileType(safeName);
+        const mime =
+          detected === 'md'
+            ? 'text/markdown'
+            : detected === 'docx'
+              ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+              : 'application/pdf';
+        const file = new File([bytes], safeName, { type: mime });
         void handleImportFile(file);
       } catch {
         setErrorMessage('Could not read the incoming PDF file.');

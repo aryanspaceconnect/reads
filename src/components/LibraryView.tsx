@@ -255,9 +255,9 @@ export function LibraryView({
       <input
         ref={fileInputRef}
         type="file"
-        accept=".pdf,application/pdf"
+        accept=".pdf,.md,.markdown,.mdown,.mkd,.txt,.docx,application/pdf,text/markdown,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         className="hidden"
-        aria-label="Upload PDF file"
+        aria-label="Open PDF, Markdown, or DOCX file"
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (file) {
@@ -441,7 +441,7 @@ export function LibraryView({
                   ? uploadProgress?.phase === 'uploading'
                     ? `${uploadProgress.percent}%`
                     : 'Adding'
-                  : 'Add PDF'}
+                  : 'Add file'}
               </span>
             </button>
           </div>
@@ -625,7 +625,12 @@ export function LibraryView({
                               </span>
                               <div className="pt-3 border-t border-[var(--border-hairline)] flex items-center justify-between gap-2">
                                 <span className="text-[11px] text-[var(--ink-secondary)] truncate">
-                                  {book.author || 'PDF'}
+                                  {book.author ||
+                                    (book.fileType === 'md'
+                                      ? 'Markdown'
+                                      : book.fileType === 'docx'
+                                        ? 'DOCX'
+                                        : 'PDF')}
                                 </span>
                               </div>
                             </div>

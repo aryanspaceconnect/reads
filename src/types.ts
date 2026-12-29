@@ -62,11 +62,14 @@ export interface UploadProgress {
   percent: number;
 }
 
+export type BookFileType = 'pdf' | 'md' | 'docx';
+
 export interface BookRecord {
   id: string;
   title: string;
   author?: string;
   fileName: string;
+  fileType?: BookFileType;
   fileSize: number;
   pageCount: number;
   currentPage: number;
@@ -101,10 +104,25 @@ export interface OutlineItem {
   level: number;
 }
 
+export interface InlineSpan {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  code?: boolean;
+  strike?: boolean;
+  underline?: boolean;
+  href?: string;
+}
+
 export interface ReflowBlock {
-  kind: 'heading' | 'paragraph';
+  kind: 'heading' | 'paragraph' | 'quote' | 'list-item' | 'code' | 'hr' | 'table';
   text: string;
   sourcePage: number;
+  level?: number;
+  ordered?: boolean;
+  listIndex?: number;
+  spans?: InlineSpan[];
+  rows?: string[][];
 }
 
 export interface ThemeDefinition {

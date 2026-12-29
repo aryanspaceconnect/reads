@@ -41,6 +41,7 @@ import {
 } from '../utils/readerMath';
 import { lookupPhrase } from '../utils/apiClient';
 import { extractPageBlocksFromDoc, extractPdfOutline, openPdfDocument } from '../utils/pdfEngine';
+import { parseDocumentBytes } from '../utils/docParser';
 import { loadHighlights, loadPdfBytes, saveHighlights } from '../utils/storage';
 import { DisplayPanel } from './DisplayPanel';
 import { ContentsDrawer } from './ContentsDrawer';
@@ -51,7 +52,7 @@ import {
   SelectionToolbar,
   getHighlightSwatch,
 } from './SelectionLookup';
-import type { HighlightRect, HighlightStyle } from '../types';
+import type { HighlightRect, HighlightStyle, InlineSpan } from '../types';
 
 interface ReaderViewProps {
   book: BookRecord;
@@ -162,6 +163,43 @@ function renderTextWithHighlights(text: string, highlights: HighlightEntry[]): R
   return nodes;
 }
 
+function renderInlineSpans(
+  spans: InlineSpan[] | undefined,
+  fallbackText: string,
+  highlights: HighlightEntry[]
+): ReactNode {
+  if (!spans || spans.length === 0) {
+    return renderTextWithHighlights(fallbackText, highlights);
+  }
+  return spans.map((s, idx) => {
+    let content: ReactNode = renderTextWithHighlights(s.text, highlights);
+    if (s.code) {
+      content = (
+        <code className="px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] font-mono text-[0.86em] text-[var(--ink-primary)]">
+          {content}
+        </code>
+      );
+    }
+    if (s.bold) content = <strong className="font-semibold">{content}</strong>;
+    if (s.italic) content = <em className="italic">{content}</em>;
+    if (s.underline) content = <span className="underline underline-offset-2">{content}</span>;
+    if (s.strike) content = <s className="opacity-70">{content}</s>;
+    if (s.href) {
+      content = (
+        <a
+          href={s.href}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-[var(--accent)] underline decoration-[var(--accent)]/50 underline-offset-2"
+        >
+          {content}
+        </a>
+      );
+    }
+    return <span key={idx}>{content}</span>;
+  });
+}
+
 export function ReaderView({
   book,
   settings,
@@ -241,7 +279,8 @@ export function ReaderView({
   const prefetchTimerRef = useRef<number | null>(null);
 
   const dark = isDarkTheme(settings.theme);
-  const isTextMode = settings.viewMode === 'text';
+  const isRichDoc = book.fileType === 'md' || book.fileType === 'docx';
+  const isTextMode = isRichDoc || settings.viewMode === 'text';
 
   const isCurrentBookmarked = useMemo(
     () => book.bookmarks.some((b) => b.page === pageNumber),
@@ -474,8 +513,20 @@ export function ReaderView({
       try {
         const bytes = await loadPdfBytes(book);
         if (!bytes) {
-          throw new Error('Could not find this PDF.');
+          throw new Error('Could not find this file.');
         }
+
+        if (book.fileType === 'md' || book.fileType === 'docx') {
+          const parsed = await parseDocumentBytes(book.fileType, bytes, book.fileName);
+          if (!active) return;
+          setReflowBlocks(parsed.blocks);
+          setOutline(parsed.outline);
+          setPageCount(parsed.estimatedPages);
+          setPageNumber((prev) => clampPage(prev, parsed.estimatedPages));
+          setIsLoadingDoc(false);
+          return;
+        }
+
         const doc = await openPdfDocument(bytes);
         if (!active) {
           await doc.loadingTask.destroy().catch(() => undefined);
@@ -493,7 +544,7 @@ export function ReaderView({
         }
       } catch (err) {
         if (active) {
-          setLoadError(err instanceof Error ? err.message : 'Unable to open this PDF.');
+          setLoadError(err instanceof Error ? err.message : 'Unable to open this file.');
           setIsLoadingDoc(false);
         }
       }
@@ -1561,32 +1612,127 @@ export function ReaderView({
                     color: 'var(--ink-primary)',
                   }}
                 >
-                  {reflowBlocks.map((block, idx) =>
-                    block.kind === 'heading' ? (
-                      <h2
-                        key={`${block.sourcePage}-${idx}`}
-                        className="font-semibold tracking-tight break-after-avoid break-inside-avoid pt-1"
-                        style={{
-                          fontSize: `${Math.round(settings.fontSize * 1.24)}px`,
-                          lineHeight: 1.35,
-                          marginTop: idx === 0 ? 0 : '1.35em',
-                          marginBottom: '0.6em',
-                        }}
-                      >
-                        {renderTextWithHighlights(block.text, highlights)}
-                      </h2>
-                    ) : (
+                  {reflowBlocks.map((block, idx) => {
+                    const key = `${block.sourcePage}-${idx}`;
+                    if (block.kind === 'heading') {
+                      const lvl = Math.min(6, Math.max(1, block.level ?? 2));
+                      const scale =
+                        lvl === 1 ? 1.42 : lvl === 2 ? 1.24 : lvl === 3 ? 1.12 : 1.02;
+                      return (
+                        <h2
+                          key={key}
+                          className="font-semibold tracking-tight break-after-avoid break-inside-avoid pt-1"
+                          style={{
+                            fontSize: `${Math.round(settings.fontSize * scale)}px`,
+                            lineHeight: 1.32,
+                            marginTop: idx === 0 ? 0 : '1.35em',
+                            marginBottom: '0.55em',
+                          }}
+                        >
+                          {renderInlineSpans(block.spans, block.text, highlights)}
+                        </h2>
+                      );
+                    }
+                    if (block.kind === 'quote') {
+                      return (
+                        <blockquote
+                          key={key}
+                          className="pl-3.5 border-l-2 border-[var(--accent)]/60 text-[var(--ink-secondary)] italic break-inside-avoid"
+                          style={{ marginBottom: '0.9em' }}
+                        >
+                          {renderInlineSpans(block.spans, block.text, highlights)}
+                        </blockquote>
+                      );
+                    }
+                    if (block.kind === 'list-item') {
+                      return (
+                        <div
+                          key={key}
+                          className="flex items-start gap-2.5"
+                          style={{ marginBottom: '0.45em', paddingLeft: '0.25em' }}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="shrink-0 text-[var(--ink-muted)] tabular-nums select-none"
+                            style={{ minWidth: block.ordered ? '1.2em' : '0.6em' }}
+                          >
+                            {block.ordered ? `${block.listIndex ?? 1}.` : '•'}
+                          </span>
+                          <span className="flex-1 min-w-0">
+                            {renderInlineSpans(block.spans, block.text, highlights)}
+                          </span>
+                        </div>
+                      );
+                    }
+                    if (block.kind === 'code') {
+                      return (
+                        <pre
+                          key={key}
+                          className="p-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] font-mono text-[0.78em] leading-[1.5] whitespace-pre-wrap break-words break-inside-avoid text-[var(--ink-primary)]"
+                          style={{ marginBottom: '0.95em' }}
+                        >
+                          <code>{block.text}</code>
+                        </pre>
+                      );
+                    }
+                    if (block.kind === 'hr') {
+                      return (
+                        <hr
+                          key={key}
+                          className="border-0 border-t border-[var(--border-hairline)] my-5"
+                        />
+                      );
+                    }
+                    if (block.kind === 'table' && block.rows && block.rows.length > 0) {
+                      return (
+                        <div
+                          key={key}
+                          className="overflow-x-auto break-inside-avoid"
+                          style={{ marginBottom: '1em' }}
+                        >
+                          <table className="w-full border-collapse text-[0.84em]">
+                            <tbody>
+                              {block.rows.map((row, rIdx) => (
+                                <tr
+                                  key={rIdx}
+                                  className="border-b border-[var(--border-hairline)]"
+                                >
+                                  {row.map((cell, cIdx) =>
+                                    rIdx === 0 ? (
+                                      <th
+                                        key={cIdx}
+                                        className="py-1.5 pr-3 text-left font-semibold text-[var(--ink-primary)]"
+                                      >
+                                        {cell}
+                                      </th>
+                                    ) : (
+                                      <td
+                                        key={cIdx}
+                                        className="py-1.5 pr-3 text-left text-[var(--ink-secondary)]"
+                                      >
+                                        {cell}
+                                      </td>
+                                    )
+                                  )}
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      );
+                    }
+                    return (
                       <p
-                        key={`${block.sourcePage}-${idx}`}
+                        key={key}
                         style={{
                           marginBottom: '0.9em',
                           textWrap: 'pretty',
                         }}
                       >
-                        {renderTextWithHighlights(block.text, highlights)}
+                        {renderInlineSpans(block.spans, block.text, highlights)}
                       </p>
-                    )
-                  )}
+                    );
+                  })}
                 </div>
               </div>
             )}
